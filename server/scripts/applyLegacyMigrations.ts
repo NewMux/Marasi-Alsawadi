@@ -62,6 +62,7 @@ export const MIGRATION_FILES = [
   "drizzle/migrations/0050_round18_vat_activation.sql",
   "drizzle/migrations/0051_round20_user_soft_delete.sql",
   "drizzle/migrations/0052_round20_visitor_category_archive.sql",
+  "drizzle/migrations/0053_round20_petty_cash_funding.sql",
 ];
 
 // A schema-object-already-exists error (duplicate column/key/table) from a

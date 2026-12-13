@@ -94,11 +94,23 @@ export default function CommandCenterPage() {
     for (const entry of reportExpenses as any[]) { const id = Number(entry.categoryId); totals.set(id, (totals.get(id) || 0) + Number(entry.amount || 0)); }
     return Array.from(totals.entries()).map(([categoryId, total]) => ({ name: (expenseCategories as any[]).find((c) => c.id === categoryId)?.name || t("finance.expenseFallback"), total })).sort((a, b) => b.total - a.total);
   }, [reportExpenses, expenseCategories, t]);
-  const reportTicketTypeBreakdown = useMemo(() => {
-    const totals = new Map<string, { count: number; amount: number }>();
-    for (const row of reportPurchaseRows as any[]) { if (!row.line) continue; const key = row.line.ticketType === "companion" ? t("settings.companionWord") : t("settings.waterparkWord"); const current = totals.get(key) || { count: 0, amount: 0 }; current.count += 1; current.amount += Number(row.line.totalAmount || 0); totals.set(key, current); }
-    return Array.from(totals.entries()).map(([label, entry]) => ({ label, ...entry }));
-  }, [reportPurchaseRows, t]);
+  // PRD Round 20, item A4: the breakdown used to count every visitor line
+  // (refunded receipts included), sum the lines' gross amounts and group by
+  // an old field (companion or not), so it could never match the boxes. It
+  // now uses the same per-ticket-type figures as Finance Reports: issued
+  // tickets only, by real ticket type, net of VAT.
+  const { data: reportTicketTypes = [] } = trpc.platform.finance.ticketRevenueByType.useQuery({ from: reportFrom, to: reportTo }, { enabled: canPrintReport });
+  const reportTicketTypeBreakdown = useMemo(() => (reportTicketTypes as any[]).map((row) => {
+    const net = Number(row.totalAmount || 0);
+    const vat = Number(row.vatAmount || 0);
+    const discount = Number(row.discountAmount || 0);
+    // Gross before discount, so that Gross − Discount − VAT = Net on every row.
+    return { label: row.ticketTypeName, receipts: Number(row.receiptCount || 0), visitors: Number(row.ticketCount || 0), gross: net + vat + discount, discount, vat, net };
+  }), [reportTicketTypes]);
+  const reportTicketTotals = useMemo(() => reportTicketTypeBreakdown.reduce((total, row) => ({
+    receipts: total.receipts + row.receipts, visitors: total.visitors + row.visitors, gross: total.gross + row.gross, discount: total.discount + row.discount, vat: total.vat + row.vat, net: total.net + row.net,
+  }), { receipts: 0, visitors: 0, gross: 0, discount: 0, vat: 0, net: 0 }), [reportTicketTypeBreakdown]);
+  const reportNotIssued = reportTickets.filter((entry: any) => entry.status && entry.status !== "issued").length;
 
   if (isGuard) return <><PageHeader eyebrow={t("cc.gateEyebrow")} title={`${t("cc.goodMorning")} ${user?.name?.split(" ")[0] || t("cc.guardFallback")}.`} description={t("cc.guardDescription")} actions={<StatusPill tone="success">{t("cc.scannerReady")}</StatusPill>}/><div className="grid gap-4 sm:grid-cols-3"><MetricCard icon={ScanLine} label={t("cc.scannerStatus")} value={t("cc.ready")} detail={t("cc.cameraOrUsb")} tone="green"/><MetricCard icon={CheckCircle2} label={t("cc.allowedToday")} value={String(scanAllowed)} detail={t("cc.successfulAdmissions")} tone="green"/><MetricCard icon={CircleAlert} label={t("cc.recentDecisions")} value={String(scans.length)} detail={t("cc.latestGateActivity")} tone="amber"/></div><div className="mt-6 grid gap-6 xl:grid-cols-[1.1fr_.9fr]"><Surface tone="dark"><div className="text-[10px] font-semibold uppercase tracking-[.16em] text-teal-tint">{t("cc.entranceControl")}</div><h2 className="mt-3 font-serif text-3xl tracking-[-.05em] text-white">{t("cc.validateNextTicket")}</h2><p className="mt-3 max-w-md text-sm leading-6 text-[#c5c5ca]">{t("cc.gateChecksDescription")}</p><PrimaryButton className="mt-6" onClick={() => setLocation("/gate")}>{t("cc.openGateScanner")} <ArrowRight size={15} className="ml-2"/></PrimaryButton></Surface><Surface><SectionHeader title={t("cc.recentGateActivity")} description={t("cc.minimumTicketData")}/>{scans.length ? <div className="divide-y divide-divider">{scans.slice(0, 6).map((entry: any) => <div className="flex items-center justify-between gap-3 py-3" key={entry.id}><div><div className="text-sm font-medium">{entry.ticketNumber || entry.ticketId || t("cc.ticketScan")}</div><div className="mt-1 text-xs text-muted">{dateLabel(entry.scannedAt || entry.createdAt)} · {entry.reason || t("cc.validated")}</div></div><StatusPill tone={entry.result === "allowed" ? "success" : "danger"}>{entry.result || t("cc.denied")}</StatusPill></div>)}</div> : <EmptyState title={t("cc.noScansYet")} description={t("cc.nextGateDecision")}/>}</Surface></div></>;
 
@@ -126,7 +138,7 @@ export default function CommandCenterPage() {
 
     {canPrintReport && !cashierReportPrinting && <ReportDocument title={t("cc.reportDocTitle")} generatedLabel={t("cc.reportGenerated")} generatedByLabel={t("cc.reportGeneratedBy")} generatedBy={user?.name || "—"}>
       <p className="report-sub">{t("cc.reportPeriodLabel")}: {formatDateDmy(reportFrom)} – {formatDateDmy(reportTo)}</p>
-      {sections.tickets && <ReportSection title={t("cc.sectionTicketsIssued")}><ReportStatGrid><ReportStat label={t("cc.ticketsIssuedPeriod")} value={String(reportTickets.length)}/><ReportStat label={t("cc.totalTicketRevenue")} value={money(reportRevenue)}/></ReportStatGrid></ReportSection>}
+      {sections.tickets && <ReportSection title={t("cc.sectionTicketsIssued")}><ReportStatGrid><ReportStat label={t("cc.ticketsIssuedPeriod")} value={String(reportTickets.length)}/><ReportStat label={t("cc.ticketRevenueNet")} value={money(reportTicketTotals.net)}/><ReportStat label={t("cc.totalRevenueAllStreams")} value={money(reportRevenue)}/></ReportStatGrid></ReportSection>}
       {sections.profitLoss && <ReportSection title={t("cc.sectionProfitLoss")}>
         <div className="report-chart-row">
           <ReportStatGrid><ReportStat label={t("cc.reportRevenue")} value={money(reportRevenue)}/><ReportStat label={t("cc.reportExpenses")} value={money(reportExpenseTotal)}/><ReportStat label={t("cc.reportNetResult")} value={money(reportRevenue - reportExpenseTotal)}/></ReportStatGrid>
@@ -145,7 +157,15 @@ export default function CommandCenterPage() {
       </ReportSection>}
       {sections.visitors && <ReportSection title={t("cc.sectionVisitors")}><ReportStatGrid><ReportStat label={t("cc.reportCustomerVisits")} value={String(reportTickets.length)}/><ReportStat label={t("cc.reportUniqueCustomers")} value={String(reportUniqueCustomers)}/></ReportStatGrid></ReportSection>}
       {sections.expenses && <ReportSection title={t("cc.sectionExpenses")}>{reportExpensesByCategory.length ? <ReportTable headers={[{ label: t("cc.reportCategoryCol") }, { label: t("cc.reportAmountCol"), num: true }]} rows={reportExpensesByCategory.map((row) => [row.name, money(row.total)])}/> : <p className="report-sub">{t("cc.reportNoExpenses")}</p>}</ReportSection>}
-      {sections.ticketTypeBreakdown && <ReportSection title={t("cc.sectionTicketTypeBreakdown")}>{reportTicketTypeBreakdown.length ? <ReportTable headers={[{ label: t("cc.reportTicketTypeCol") }, { label: t("cc.reportCountCol"), num: true }, { label: t("cc.reportAmountCol"), num: true }]} rows={reportTicketTypeBreakdown.map((row) => [row.label, String(row.count), money(row.amount)])}/> : <p className="report-sub">{t("cc.reportNoTicketTypeData")}</p>}</ReportSection>}
+      {sections.ticketTypeBreakdown && <ReportSection title={t("cc.sectionTicketTypeBreakdown")}>{reportTicketTypeBreakdown.length ? <>
+        <ReportTable
+          headers={[{ label: t("cc.reportTicketTypeCol") }, { label: t("cc.breakdownReceipts"), num: true }, { label: t("cc.breakdownVisitors"), num: true }, { label: t("cc.breakdownGross"), num: true }, { label: t("cc.breakdownDiscount"), num: true }, { label: t("cc.breakdownVat"), num: true }, { label: t("cc.breakdownNet"), num: true }]}
+          rows={[
+            ...reportTicketTypeBreakdown.map((row) => [row.label, String(row.receipts), String(row.visitors), money(row.gross), money(row.discount), money(row.vat), money(row.net)]),
+            [t("reports.totalRow"), String(reportTicketTotals.receipts), String(reportTicketTotals.visitors), money(reportTicketTotals.gross), money(reportTicketTotals.discount), money(reportTicketTotals.vat), money(reportTicketTotals.net)],
+          ]}/>
+        <p className="report-sub">{t("cc.breakdownNote")}{reportNotIssued > 0 ? ` ${t("cc.breakdownNotIssuedNote", { count: reportNotIssued })}` : ""}</p>
+      </> : <p className="report-sub">{t("cc.reportNoTicketTypeData")}</p>}</ReportSection>}
       <div className="report-footer">{t("cc.reportFooter")}</div>
     </ReportDocument>}
   </>;
