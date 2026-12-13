@@ -40,24 +40,59 @@ export function rangesOverlap(a: TimeRange, b: TimeRange): boolean {
   return a.start < b.end && b.start < a.end;
 }
 
-export type ExistingHourlyBooking = { id: number; bookingDate: string; startTime: string | null; hours: number; status: string };
+export type PricingMethod = "hourly" | "daily" | "fixed";
+
+/**
+ * PRD Round 20, item A1 (client answer): the period ANY booking occupies.
+ *  - hourly with a start time: that time, for `quantity` hours;
+ *  - daily: whole days from its date, `quantity` days;
+ *  - fixed-price, or a booking with no recorded time: the whole day.
+ */
+export function bookingRange(method: PricingMethod | string | null | undefined, isoDate: string, startTime: string | null | undefined, quantity: number): TimeRange | null {
+  const day = dayNumber(isoDate);
+  if (day === null) return null;
+  if (method === "hourly") {
+    const range = hourlyRange(isoDate, startTime, quantity);
+    if (range) return range;
+  }
+  const days = method === "daily" ? Math.max(1, Math.ceil(Number(quantity) - 1e-9)) : 1;
+  return { start: day * 1440, end: (day + days) * 1440 };
+}
+
+export type ExistingBooking = { id: number; bookingDate: string; startTime: string | null; quantity: number; status: string };
 
 /**
  * The first ACTIVE booking (not cancelled, not the one being edited) whose
- * time overlaps `wanted`. Bookings with no recorded start time cannot be
- * placed on the clock and are left to the date-level warning.
+ * period overlaps `wanted`. All bookings compared belong to one facility,
+ * so they share its pricing method.
  */
-export function findHourlyOverlap<T extends ExistingHourlyBooking>(wanted: TimeRange, existing: T[], excludeBookingId?: number): { booking: T; range: TimeRange } | null {
+export function findBookingOverlap<T extends ExistingBooking>(method: PricingMethod | string | null | undefined, wanted: TimeRange, existing: T[], excludeBookingId?: number): { booking: T; range: TimeRange } | null {
   for (const booking of existing) {
     if (booking.status === "cancelled" || booking.id === excludeBookingId) continue;
-    const range = hourlyRange(booking.bookingDate, booking.startTime, booking.hours);
+    const range = bookingRange(method, booking.bookingDate, booking.startTime, booking.quantity);
     if (range && rangesOverlap(wanted, range)) return { booking, range };
   }
   return null;
 }
 
+function dayToDisplay(day: number): string {
+  const date = new Date(day * 86_400_000);
+  return `${String(date.getUTCDate()).padStart(2, "0")}/${String(date.getUTCMonth() + 1).padStart(2, "0")}/${date.getUTCFullYear()}`;
+}
+
+/** How a reserved period reads in a message: times for an hourly slot, dates (last day included) for whole days. */
+export function describeRange(range: TimeRange): { from: string; to: string; wholeDay: boolean } {
+  if (range.start % 1440 === 0 && range.end % 1440 === 0) {
+    const firstDay = range.start / 1440;
+    const lastDay = range.end / 1440 - 1;
+    return { from: dayToDisplay(firstDay), to: dayToDisplay(lastDay), wholeDay: firstDay === lastDay };
+  }
+  return { from: minutesToTime(range.start), to: minutesToTime(range.end), wholeDay: false };
+}
+
 /** Bilingual, because server errors reach the cashier's screen as-is. */
-export function overlapMessage(from: string, to: string, referenceNumber: number): string {
+export function overlapMessage(from: string, to: string, referenceNumber: number, wholeDay = false): string {
+  if (wholeDay) return `This facility is already reserved for the whole day on ${from} (booking #${referenceNumber}). / هذا المرفق محجوز طوال يوم ${from} (حجز رقم ${referenceNumber}).`;
   return `This facility is already reserved from ${from} to ${to} (booking #${referenceNumber}). / هذا المرفق محجوز من ${from} إلى ${to} (حجز رقم ${referenceNumber}).`;
 }
 

@@ -38,7 +38,7 @@ So your guess is half right. 285 is visitors and 51 is receipts. But 734.930 is 
 
 | Item | Result |
 |---|---|
-| **A1** Overlap | Hourly bookings are checked on the server on create and on edit; the edited booking is ignored. Touching times (3:00 end, 3:00 start) are allowed. A cancelled booking frees its slot. Bilingual error: *"This facility is already reserved from 14:00 to 17:00 (booking #12). / هذا المرفق محجوز من 14:00 إلى 17:00 (حجز رقم 12)."* Bookings for the same facility are handled one at a time, so two cashiers can't book the same slot at the same moment. |
+| **A1** Overlap | **Every booking type** is checked on the server on create and on edit; the edited booking is ignored. Hourly bookings occupy their time slot, daily bookings their whole days, and fixed-price bookings (which have no time) the whole day, so a daily or fixed-price booking also blocks any hourly slot inside it. Touching times or days are allowed (3:00 end, 3:00 start; a stay ending on the 14th and one starting on the 15th). A cancelled booking frees its period. Bilingual errors: *"This facility is already reserved from 14:00 to 17:00 (booking #12)"*, *"… from 13/12/2026 to 14/12/2026 …"* or *"… for the whole day on 20/12/2026 …"*, each followed by the Arabic. An edit is checked only when its date, time or duration changes, so correcting the name or notes of an older booking that already overlapped still works. Bookings for the same facility are handled one at a time, so two cashiers can't book the same period at the same moment. |
 | **A2** Name + phone | Required on create and on edit, checked on the server. Old bookings without a phone stay visible; editing one asks for the phone. |
 | **A3** Pie chart | The slices no longer print raw numbers. A legend shows "Revenue: OMR x.xxx / Expenses: OMR x.xxx" with 3 decimals, equal to the boxes. This pie is the only chart in the app. |
 | **A4** | See section 1. Waiting for your OK before any number changes. |
@@ -55,16 +55,19 @@ So your guess is half right. 285 is visitors and 51 is receipts. But 734.930 is 
 | **B10** Audit filters | From / To dates and a User filter on Audit Activity. |
 | **B11** Remove visitor category | A **Remove** button asks for confirmation. If no ticket ever used the category, it is deleted. If one did, it is archived: hidden from the ticket screen and from new tickets, kept on old tickets and in reports, and shown as "Removed (archived)" in settings. |
 
-### Decisions we made — please confirm or correct
+### Decisions
 
-1. **A1, daily and fixed-price facilities:** the PRD covers hourly bookings, so only hourly is blocked. Daily and fixed bookings keep the existing "already booked" warning. Should they be blocked too?
+Confirmed on 13 Dec: overlaps are blocked for all booking types (A1), and the Accountant gets only the top-up pop-up (B7).
+
+Still open, please confirm or correct:
+
+1. **A1, older hourly bookings with no start time** (made before start times were recorded) count as the whole day, the same rule as fixed-price bookings.
 2. **A1, single server:** the one-at-a-time protection assumes the app runs as one server, which is the current Coolify setup. If it is ever scaled to several copies, this needs a database lock, about half a day.
 3. **A5, users deleted before this release:** their database rows were already removed, so their names cannot be recovered from the user table.
    - The audit log recovers the name from the original "user deleted" entry and shows it with "(deleted)".
    - Petty cash funds take the name from their spends.
    - Elsewhere the name shows as "—". No blank rows remain in lists.
-4. **B7:** see the table above; we read the item as the top-up pop-up only.
-5. **B11:** an archived category keeps its code, so a new category must use a different code.
+4. **B11:** an archived category keeps its code, so a new category must use a different code.
 
 ## 3. Staging verification
 
@@ -74,7 +77,7 @@ PRD test checklist:
 
 | # | Test | Result |
 |---|---|---|
-| 1 | Overlapping hourly booking | Rejected with the bilingual "reserved from … to …" message (screenshot `a1-overlap-warning.png`) |
+| 1 | Overlapping booking | Rejected with the bilingual "reserved from … to …" message: hourly (`a1-overlap-warning.png`), daily (`a1-daily-overlap.png`) and fixed-price |
 | 2 | Booking that starts when the other ends | Accepted |
 | 3 | Cancel, then book the same slot | Accepted |
 | 4 | No name / no phone, on create and on edit | Rejected |
@@ -87,13 +90,14 @@ PRD test checklist:
 
 Also checked on staging:
 
+- A1 for daily and fixed-price facilities: a stay overlapping an existing stay is rejected and one starting the next day is accepted; a second fixed-price booking on the same day is rejected and one on the next day accepted; after a cancellation the day can be booked again; stretching an existing stay into a booked day is rejected, while editing it without changing its dates is accepted.
 - B3: an edit to 18:00 is accepted, and an edit into an occupied slot is rejected.
 - B7: the Accountant can top up, the Cashier cannot, and the Accountant cannot adjust a balance.
 - B8: Cash 44.400 + Card 118.350 = Total 162.750, which equals the ledger.
 - B9: the cashier filter narrows ticket purchases (2 of 3) and bookings.
 - B4: the dated report's balances agree with the database (opening 45.500, spent 15.250, closing 30.250).
 
-Automated checks: `pnpm exec tsc --noEmit` is clean, and `pnpm exec vitest run` passes (101 tests in 18 files). New tests cover the overlap rule, the payment-method split, the petty cash day report and search, and the migration list.
+Automated checks: `pnpm exec tsc --noEmit` is clean, and `pnpm exec vitest run` passes (105 tests in 18 files). New tests cover the overlap rule, the payment-method split, the petty cash day report and search, and the migration list.
 
 ## 4. Totals before and after — identical
 
@@ -172,29 +176,30 @@ To build:
 
 *Question:* editing a spend from an already closed period changes that period's expenses. We propose the same rule as expense edits: a warning and confirmation for a settled period. Is that acceptable?
 
-**C2 — Top-up from Bank or Cash: about 2 working days, but it needs a decision first.**
+**C2 — Top-up from Bank or Cash: about 2.5 working days.** Scope as decided on 13 Dec: two accounts only, using the Cash and Bank accounts Cash Flow already has.
 
-Today a top-up moves no money in Cash Flow. Each **spend** is recorded as an expense paid from the **Cash** account at the moment it is spent. If the top-up is also deducted from Bank or Cash, every rial would be counted twice: once at the top-up and once at the spend.
+How it works:
 
-Our proposal:
+1. **Opening balances.** The Accountant sets the opening balance of Cash and of Bank once, at a start date. It is recorded as one balance adjustment per account on that date, so the balance becomes exactly the amount entered. Nothing before the start date changes. The start date can be today or later, never in the past. After that, only the Admin can correct it, using the existing balance adjustment.
+2. **Top-ups.** From the start date, the "Send a top-up" pop-up asks for the source, Bank or Cash. The amount leaves that account on the top-up date and shows as its own line, "Petty cash top-ups", in Cash Flow and in Finance Control's Cash/Bank balances. It is not an expense.
+3. **Old top-ups and the current float** stay exactly as they are. Nothing is deducted retroactively.
+4. **Spends from the start date** still count as expenses everywhere (Command Centre, Finance Control, reports). They are no longer deducted from Cash, because that money already left Cash or Bank when it was topped up. Otherwise every rial would be deducted twice.
 
-- Treat the petty cash float as its own account, **Petty cash**, next to Cash and Bank.
-- A top-up becomes a transfer from Bank or Cash into Petty cash. It is not an expense.
-- Spends made after go-live come out of Petty cash instead of Cash. The expense totals stay the same.
-- Old top-ups and old spends stay exactly as they are.
+Consequence of point 4: the Cash opening balance must be the cash actually held (in the safe or till), **not** counting what custodians hold. The float custodians already hold is then spent without touching Cash, which is correct because it is not part of the counted opening balance.
 
-*Decision needed:* the float the custodians hold today is still counted inside Cash. At go-live, either:
+Work:
 
-- (a) record one transfer of the current unspent float from Cash to Petty cash, dated the go-live day; this changes no past figures; or
-- (b) start Petty cash at zero.
+- a new nullable source-account column on top-ups (old top-ups stay NULL, with no Cash Flow effect);
+- the opening-balance form for the Accountant;
+- the source field in the pop-up;
+- the Cash Flow and Finance Control changes, plus printed reports;
+- tests, then the before/after totals check.
 
-We recommend (a).
-
-**Work:** a new nullable column on top-ups (the source account), Cash Flow and Finance Control showing the Petty cash account, tests, and the before/after totals check.
+Deploying C2 changes no figure by itself. Figures change only from the start date the Accountant sets.
 
 ## 7. Effort
 
 A and B fitted inside the 3 working days, so no extra time is needed. Still to do:
 
 - A4's breakdown change, half a day once you confirm;
-- C1 and C2 as estimated above, once you confirm scope.
+- C1 and C2 as estimated above, once you confirm.

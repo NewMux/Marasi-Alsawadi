@@ -616,6 +616,7 @@ const dict = {
   "facility.customerRequiredHint": { en: "Required — the customer's phone number, then the name for a new customer.", ar: "مطلوب — رقم هاتف العميل، ثم الاسم إذا كان عميلاً جديداً." },
   "facility.nameAndPhoneRequired": { en: "Customer name and phone number are required.", ar: "اسم العميل ورقم الهاتف مطلوبان." },
   "facility.alreadyReserved": { en: "The facility is already reserved from {from} to {to}.", ar: "المرفق محجوز بالفعل من {from} إلى {to}." },
+  "facility.alreadyReservedDay": { en: "The facility is already reserved for the whole day on {date}.", ar: "المرفق محجوز بالفعل طوال يوم {date}." },
   "facility.endAfterStart": { en: "The end time must be after the start time.", ar: "يجب أن يكون وقت الانتهاء بعد وقت البدء." },
   "facility.phoneFromCustomer": { en: "From the customer record", ar: "من سجل العميل" },
   "facility.customerOptionalHint": { en: "Optional — link this booking to a customer record, the same phone lookup as Ticket Desk.", ar: "اختياري — اربط هذا الحجز بسجل عميل، بنفس البحث بالهاتف المستخدم في مكتب التذاكر." },

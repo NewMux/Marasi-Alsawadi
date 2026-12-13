@@ -40,7 +40,7 @@ import {
   listFacilityTypes, getFacilityType, createFacilityType, updateFacilityType, deleteFacilityType,
   listAddonServices, getAddonService, createAddonService, updateAddonService, deleteAddonService,
   findOrCreateRevenueCategoryForFacility, createFacilityBooking, listFacilityBookings, listFacilityBookingAddons, getFacilityBooking, addFacilityBookingAddons, updateFacilityBookingDetails, cancelFacilityBooking, deleteFacilityBooking,
-  addFacilityBookingPayment, autoCancelOverdueFacilityBookings, findFacilityBookingConflict, findHourlyFacilityOverlap, listFacilityBookingsForFacility, getUserDisplayName, fillMissingGuestPhone, getRevenueByPaymentMethod, deleteVisitorCategory,
+  addFacilityBookingPayment, autoCancelOverdueFacilityBookings, findFacilityBookingConflict, findFacilityOverlap, listFacilityBookingsForFacility, getUserDisplayName, fillMissingGuestPhone, getRevenueByPaymentMethod, deleteVisitorCategory,
   listPrdTicketPurchases, listPrdTicketLines, getCustomerById, refundPrdTicketPurchase, deletePrdTicketPurchase, getPrdTicketPurchase,
   listExpenseAdjustments, createExpenseAdjustment, createExpenseTransfer, getExpenseCategoryBalances,
   listRevenueCategories, createRevenueCategory, updateRevenueCategory, deleteRevenueCategory, getRevenueCategory,
@@ -57,7 +57,7 @@ import {
 } from "../ticketingDb";
 import { applyFacilityDiscount, calculateFacilityFees, calculateFacilityLineAmount, calculateFacilityVat, calculatePrdPurchasePricing, calculateTicketPricing, extractTicketToken, isPositiveMoney, MAX_TICKETS_PER_PURCHASE, minorToMoney, moneyToMinor, percentageToBasisPoints } from "../ticketingRules";
 import { normalizeRateCode } from "../rateCatalogRules";
-import { hasPhoneNumber, NAME_AND_PHONE_REQUIRED_MESSAGE, overlapMessage } from "../facilityBookingRules";
+import { bookingRange, hasPhoneNumber, NAME_AND_PHONE_REQUIRED_MESSAGE, overlapMessage } from "../facilityBookingRules";
 import { assertNotInSettledPeriod, getVatSettings, SettledPeriodError, writeFinanceAudit, snapshotLedgerRecord, findPettyCashSpendForExpense, changePaymentMethod, createAccountTransfer, createAccountAdjustment, listAccountMovements, listFinanceAudit, getAccountBalancesAsAt, ADJUSTMENT_CATEGORIES } from "../financeControl";
 import { createRestoreRequest, getRestoreRequest, isRestoreSupportUser, listRestoreRequests, updateRestoreRequest } from "../backup";
 import { publicTicketUrl, requestOrigin } from "../ticketUrl";
@@ -251,12 +251,16 @@ async function withFacilityLock<T>(facilityTypeId: number, task: () => Promise<T
   }
 }
 
-async function assertNoHourlyOverlap(facilityTypeId: number, bookingDate: string, startTime: string | null | undefined, hours: number, excludeBookingId?: number) {
-  if (!startTime) return;
+// PRD Round 20, item A1: every booking type is checked (client answer,
+// 13 Dec) — hourly by its time slot, daily by its whole days, fixed-price
+// as the whole day.
+async function assertNoFacilityOverlap(facilityTypeId: number, bookingDate: string, startTime: string | null | undefined, quantity: number, excludeBookingId?: number) {
   await autoCancelOverdueFacilityBookings();
-  const overlap = await findHourlyFacilityOverlap(facilityTypeId, bookingDate, startTime, hours, excludeBookingId);
-  if (overlap) throw new TRPCError({ code: "CONFLICT", message: overlapMessage(overlap.from, overlap.to, overlap.referenceNumber) });
+  const overlap = await findFacilityOverlap(facilityTypeId, bookingDate, startTime, quantity, excludeBookingId);
+  if (overlap) throw new TRPCError({ code: "CONFLICT", message: overlapMessage(overlap.from, overlap.to, overlap.referenceNumber, overlap.wholeDay) });
 }
+
+const daysInclusive = (fromDate: string, toDate: string) => Math.max(1, Math.round((Date.parse(`${toDate}T00:00:00Z`) - Date.parse(`${fromDate}T00:00:00Z`)) / 86_400_000) + 1);
 
 async function resolveFacilityBookingPricing(input: { facilityTypeId: number; quantity: number; addons: Array<{ addonServiceId: number; quantity: number }>; partnerEntityId?: number }) {
   const facility = await getFacilityType(input.facilityTypeId);
@@ -834,17 +838,21 @@ export const platformRouter = router({
       // current slot is never reported as a conflict with itself.
       excludeBookingId: z.number().int().positive().optional(),
       // PRD Round 20, item A1: for an hourly facility the screen also sends
-      // the wanted time, and gets back the booking that blocks it (if any).
+      // the wanted time. For every facility type the booking that blocks the
+      // wanted period (if any) comes back as `timeOverlap`.
       startTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
       hours: z.number().positive().optional(),
     })).query(async ({ input }) => {
       await autoCancelOverdueFacilityBookings();
-      const conflict = await findFacilityBookingConflict(input.facilityTypeId, input.fromDate, input.toDate, input.excludeBookingId);
-      if (!conflict) return null;
-      const timeOverlap = input.startTime && input.hours
-        ? await findHourlyFacilityOverlap(input.facilityTypeId, input.fromDate, input.startTime, input.hours, input.excludeBookingId)
-        : null;
       const facility = await getFacilityType(input.facilityTypeId);
+      const conflict = await findFacilityBookingConflict(input.facilityTypeId, input.fromDate, input.toDate, input.excludeBookingId);
+      // An hourly booking can only be placed once its time is known; daily
+      // and fixed-price bookings occupy whole days.
+      const timeOverlap = facility?.pricingMethod === "hourly"
+        ? (input.startTime && input.hours ? await findFacilityOverlap(input.facilityTypeId, input.fromDate, input.startTime, input.hours, input.excludeBookingId) : null)
+        : await findFacilityOverlap(input.facilityTypeId, input.fromDate, null, facility?.pricingMethod === "daily" ? daysInclusive(input.fromDate, input.toDate) : 1, input.excludeBookingId);
+      if (!conflict && !timeOverlap) return null;
+      if (!conflict) return { referenceNumber: timeOverlap!.referenceNumber, customerName: timeOverlap!.customerName, status: null, hoursRemaining: null, timeOverlap };
       const hoursRemaining = conflict.booking.status === "booking" && facility?.autoCancelEnabled
         ? Math.max(0, facility.autoCancelHours - (Date.now() - new Date(conflict.booking.createdAt).getTime()) / 3_600_000)
         : null;
@@ -902,7 +910,7 @@ export const platformRouter = router({
       const resolved = await resolveFacilityBookingPricing(input);
       if (resolved.facility.pricingMethod === "hourly" && !input.startTime) throw new TRPCError({ code: "BAD_REQUEST", message: "Enter the start time for an hourly booking. / أدخل وقت البدء للحجز بالساعة." });
       return withFacilityLock(resolved.facility.id, async () => {
-      if (resolved.facility.pricingMethod === "hourly") await assertNoHourlyOverlap(resolved.facility.id, input.bookingDate, input.startTime, resolved.facilityQuantity);
+      await assertNoFacilityOverlap(resolved.facility.id, input.bookingDate, resolved.facility.pricingMethod === "hourly" ? input.startTime : null, resolved.facilityQuantity);
       // PRD Round 4, Section 9.3: same phone-first pattern as Ticket Desk —
       // an existing customerId is used as-is, a name+phone with no id
       // creates a new guest record, and neither leaves the booking with no
@@ -971,8 +979,17 @@ export const platformRouter = router({
       const discountPercentage = partnerChanged ? partnerFields.discountPercentage ?? null : booking.discountPercentage;
       const quantity = facility.pricingMethod === "fixed" ? 1 : (input.quantity ?? Number(booking.quantity));
       if (facility.pricingMethod !== "fixed" && !(quantity > 0)) throw new TRPCError({ code: "BAD_REQUEST", message: "Enter a valid duration" });
-      // PRD Round 20, items A1 / B3: the edited time must not overlap another active booking (this one is ignored).
-      if (facility.pricingMethod === "hourly") await assertNoHourlyOverlap(facility.id, input.bookingDate, input.startTime !== undefined ? input.startTime : booking.startTime, quantity, booking.id);
+      // PRD Round 20, items A1 / B3: the edited period must not overlap another
+      // active booking (this one is ignored). Only checked when the period
+      // actually changes, so correcting the name or notes of an older booking
+      // that already overlapped (before this check existed) still works.
+      const bookingDateBefore = typeof booking.bookingDate === "string" ? booking.bookingDate : (booking.bookingDate as unknown as Date).toISOString().slice(0, 10);
+      const startTimeAfter = facility.pricingMethod === "hourly" ? (input.startTime !== undefined ? input.startTime : booking.startTime) : null;
+      const periodBefore = bookingRange(facility.pricingMethod, bookingDateBefore, booking.startTime, Number(booking.quantity));
+      const periodAfter = bookingRange(facility.pricingMethod, input.bookingDate, startTimeAfter, quantity);
+      if (!periodBefore || !periodAfter || periodBefore.start !== periodAfter.start || periodBefore.end !== periodAfter.end) {
+        await assertNoFacilityOverlap(facility.id, input.bookingDate, startTimeAfter, quantity, booking.id);
+      }
       let customerIdUpdate: number | undefined;
       if (needsPhone) {
         const phone = input.customerPhone!.trim();

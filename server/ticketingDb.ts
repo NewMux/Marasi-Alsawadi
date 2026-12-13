@@ -7,7 +7,7 @@ import {
   ticketPurchases, ticketPurchaseLines, ticketPurchaseFees, financeEntries, users, systemSettings, cashFlowAdjustments, financeSettlements, facilityCategories, accountMovements, facilityDeposits, financeAuditLog,
 } from "../drizzle/schema";
 import { getDb, userDisplayNameSql } from "./db";
-import { findHourlyOverlap, hourlyRange, minutesToTime } from "./facilityBookingRules";
+import { bookingRange, describeRange, findBookingOverlap } from "./facilityBookingRules";
 import { sharesOfMethod, sharesOfSplit, summariseRevenueByPaymentMethod } from "./revenuePaymentMethods";
 import { calculateOperationalNet, calculatePrdPurchasePricing, decideGateEntry, formatPrdTicketNumber, formatTicketNumber, minorToMoney, moneyToMinor, validateMixedPaymentBreakdown, type PrdDiscountTierInput, type PrdTicketLineInput } from "./ticketingRules";
 
@@ -1069,23 +1069,27 @@ export async function findFacilityBookingConflict(facilityTypeId: number, fromDa
   return candidates.find((candidate) => candidate.booking.id !== excludeBookingId && candidate.start <= toDate && fromDate <= candidate.end);
 }
 
-// PRD Round 20, item A1: for an HOURLY facility, a booking whose time
-// overlaps an active (unpaid or paid) booking of the same facility is
-// rejected outright — not just warned about. Same list as the timeline and
-// the date warning above, so all three agree on what is booked.
-export async function findHourlyFacilityOverlap(facilityTypeId: number, bookingDate: string, startTime: string, hours: number, excludeBookingId?: number) {
-  const wanted = hourlyRange(bookingDate, startTime, hours);
+// PRD Round 20, item A1: a booking whose period overlaps an active (unpaid
+// or paid) booking of the same facility is rejected outright — not just
+// warned about. Hourly bookings occupy their time slot, daily bookings their
+// whole days, fixed-price bookings (no time) the whole day (client answer,
+// 13 Dec). Same list as the timeline and the date warning above, so all
+// three agree on what is booked.
+export async function findFacilityOverlap(facilityTypeId: number, bookingDate: string, startTime: string | null | undefined, quantity: number, excludeBookingId?: number) {
+  const facility = await getFacilityType(facilityTypeId);
+  const method = facility?.pricingMethod ?? null;
+  const wanted = bookingRange(method, bookingDate, startTime, quantity);
   if (!wanted) return null;
   const candidates = await listFacilityBookingsForFacility(facilityTypeId);
   const byId = new Map(candidates.map((row) => [row.booking.id, row]));
-  const overlap = findHourlyOverlap(wanted, candidates.map((row) => ({
-    id: row.booking.id, bookingDate: row.start, startTime: row.booking.startTime ?? null, hours: Number(row.booking.quantity), status: row.booking.status,
+  const overlap = findBookingOverlap(method, wanted, candidates.map((row) => ({
+    id: row.booking.id, bookingDate: row.start, startTime: row.booking.startTime ?? null, quantity: Number(row.booking.quantity), status: row.booking.status,
   })), excludeBookingId);
   if (!overlap) return null;
   const row = byId.get(overlap.booking.id)!;
   return {
     referenceNumber: row.booking.id, customerName: row.customer?.fullName || row.booking.customerName || null,
-    bookingDate: row.start, from: minutesToTime(overlap.range.start), to: minutesToTime(overlap.range.end),
+    bookingDate: row.start, ...describeRange(overlap.range),
   };
 }
 

@@ -288,6 +288,11 @@ export default function FacilityBookingsPage() {
   const conflictFromDate = selectedFacility?.pricingMethod === "daily" ? fromDate : bookingDate;
   const conflictToDate = selectedFacility?.pricingMethod === "daily" ? toDate : bookingDate;
   const hourlyNew = selectedFacility?.pricingMethod === "hourly";
+  // PRD Round 20, item A1: the blocking booking's period — times for an
+  // hourly slot, or the whole day(s) for a daily or fixed-price booking.
+  const overlapText = (overlap: { from: string; to: string; wholeDay?: boolean }) => overlap.wholeDay
+    ? t("facility.alreadyReservedDay", { date: overlap.from })
+    : t("facility.alreadyReserved", { from: overlap.from, to: overlap.to });
   const { data: bookingConflict } = trpc.platform.facilityBookings.checkConflict.useQuery(
     { facilityTypeId: Number(facilityTypeId) || 0, fromDate: conflictFromDate, toDate: conflictToDate, ...(hourlyNew && quantity > 0 ? { startTime: fromTime, hours: quantity } : {}) },
     { enabled: bookingMode === "new" && Boolean(facilityTypeId && conflictFromDate && conflictToDate) },
@@ -387,7 +392,7 @@ export default function FacilityBookingsPage() {
     const quantityForEdit = hourly ? editHours : Number(editQuantity);
     if (facility?.pricingMethod !== "fixed" && !(quantityForEdit > 0)) return toast.error(t(hourly ? "facility.endAfterStart" : "facility.enterQuantity"));
     if (!editCustomerName.trim() || (!editCustomerHasPhone && editCustomerPhone.replace(/\D/g, "").length < 7)) return toast.error(t("facility.nameAndPhoneRequired"));
-    if (editConflict?.timeOverlap) return toast.error(t("facility.alreadyReserved", { from: editConflict.timeOverlap.from, to: editConflict.timeOverlap.to }));
+    if (editConflict?.timeOverlap) return toast.error(overlapText(editConflict.timeOverlap));
     updateBooking.mutate({
       id: booking.id, bookingDate: editDate, quantity: facility?.pricingMethod === "fixed" ? undefined : quantityForEdit, customerName: editCustomerName.trim(),
       notes: editNotes,
@@ -414,7 +419,7 @@ export default function FacilityBookingsPage() {
       if (quantityInvalid) return toast.error(t("facility.enterQuantity"));
       if (matchedCustomerUnconfirmed && !customerId) return toast.error(t("tickets.confirmMatchedCustomer"));
       if (customerInvalid) return toast.error(t("facility.nameAndPhoneRequired"));
-      if (bookingConflict?.timeOverlap) return toast.error(t("facility.alreadyReserved", { from: bookingConflict.timeOverlap.from, to: bookingConflict.timeOverlap.to }));
+      if (bookingConflict?.timeOverlap) return toast.error(overlapText(bookingConflict.timeOverlap));
       create.mutate({
         // Client feedback (Round 14 follow-up): a daily facility's actual
         // reservation start is fromDate — the standalone "Date" field below
@@ -493,14 +498,14 @@ export default function FacilityBookingsPage() {
               {selectedFacility && selectedFacility.pricingMethod !== "fixed" && <p className="-mt-2 text-[11px] text-subtle">{selectedFacility.pricingMethod === "daily" ? `${quantity} ${quantity === 1 ? t("facility.day") : t("facility.daysWord")}` : `${quantity.toFixed(2)} ${t("facility.hoursWord")}`} · {t("facility.rateNotEditable")}</p>}
               {selectedFacility?.pricingMethod !== "daily" && <Field label={t("common.date")}><DateField value={bookingDate} onChange={setBookingDate}/></Field>}
               {selectedFacility?.pricingMethod === "hourly" && bookingDate && <HourlyAvailabilityTimeline bookings={facilityAvailability} date={bookingDate}/>}
-              {bookingConflict?.timeOverlap && <div className="rounded-2xl bg-danger-bg px-4 py-3 text-xs font-semibold text-danger">
-                {t("facility.alreadyReserved", { from: bookingConflict.timeOverlap.from, to: bookingConflict.timeOverlap.to })} — #{bookingConflict.timeOverlap.referenceNumber} {bookingConflict.timeOverlap.customerName || ""}
+              {hourlyNew && bookingConflict?.timeOverlap && <div className="rounded-2xl bg-danger-bg px-4 py-3 text-xs font-semibold text-danger">
+                {overlapText(bookingConflict.timeOverlap)} — #{bookingConflict.timeOverlap.referenceNumber} {bookingConflict.timeOverlap.customerName || ""}
               </div>}
               {bookingConflict && !hourlyNew && <div className="rounded-2xl bg-danger-bg px-4 py-3 text-xs text-danger">
-                <b className="block font-semibold">{t("facility.conflictWarning")}</b>
+                <b className="block font-semibold">{bookingConflict.timeOverlap ? overlapText(bookingConflict.timeOverlap) : t("facility.conflictWarning")}</b>
                 <span className="mt-1 block">
-                  {t("facility.conflictReference")} #{bookingConflict.referenceNumber} — {bookingConflict.customerName || t("facility.noCustomerName")} —{" "}
-                  {bookingConflict.status === "booking" ? t("facility.statusBookingPill") : t("facility.statusConfirmedPill")}
+                  {t("facility.conflictReference")} #{bookingConflict.referenceNumber} — {bookingConflict.customerName || t("facility.noCustomerName")}
+                  {bookingConflict.status && <> — {bookingConflict.status === "booking" ? t("facility.statusBookingPill") : t("facility.statusConfirmedPill")}</>}
                   {bookingConflict.status === "booking" && bookingConflict.hoursRemaining !== null && ` (${t("facility.hoursRemaining", { hours: Math.round(bookingConflict.hoursRemaining) })})`}
                 </span>
               </div>}
@@ -591,7 +596,7 @@ export default function FacilityBookingsPage() {
                   </div>}
                 </div>
                 <div className="mb-2"><TextField value={editNotes} onChange={(event) => setEditNotes(event.target.value)} placeholder={t("facility.notesPlaceholder")}/></div>
-                {editConflict?.timeOverlap ? <div className="mb-2 rounded-xl bg-danger-bg px-3 py-2 text-xs font-semibold text-danger">{t("facility.alreadyReserved", { from: editConflict.timeOverlap.from, to: editConflict.timeOverlap.to })} (#{editConflict.timeOverlap.referenceNumber})</div>
+                {editConflict?.timeOverlap ? <div className="mb-2 rounded-xl bg-danger-bg px-3 py-2 text-xs font-semibold text-danger">{overlapText(editConflict.timeOverlap)} (#{editConflict.timeOverlap.referenceNumber})</div>
                   : editConflict && rowFacility?.pricingMethod !== "hourly" && <div className="mb-2 rounded-xl bg-warning-bg px-3 py-2 text-xs text-warning">{t("facility.editConflict", { ref: editConflict.referenceNumber, name: editConflict.customerName || "—" })}</div>}
                 <div className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
                   <DateField value={editDate} onChange={setEditDate}/>
