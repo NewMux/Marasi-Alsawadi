@@ -13,7 +13,7 @@ import { useT, type TranslationKey } from "@/lib/i18n";
 import { blankMixedPaymentValues, isMixedPaymentValid, MixedPaymentFields, type MixedPaymentValues } from "@/components/MixedPaymentFields";
 import { omanToday } from "@/lib/omanDate";
 import { useAuth } from "@/_core/hooks/useAuth";
-import { DepositReceipt, type DepositReceiptData } from "@/components/DepositReceipt";
+import { DepositReceipt, depositReceiptNumber, type DepositReceiptData } from "@/components/DepositReceipt";
 
 const today = omanToday();
 const money = (value: unknown) => `OMR ${Number(value || 0).toLocaleString("en-OM", { minimumFractionDigits: 3, maximumFractionDigits: 3 })}`;
@@ -35,6 +35,12 @@ function daysBetween(fromDate: string, toDate: string) {
   if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) return 0;
   return Math.max(0, Math.round((to.getTime() - from.getTime()) / 86_400_000) + 1);
 }
+function addHoursToTime(time: string, hours: number) {
+  const [hour, minute] = time.split(":").map(Number);
+  if ([hour, minute].some((value) => Number.isNaN(value)) || !(hours > 0)) return "";
+  const total = (hour * 60 + minute + Math.round(hours * 60)) % 1440;
+  return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+}
 function hoursBetween(fromTime: string, toTime: string) {
   if (!fromTime || !toTime) return 0;
   const [fromHour, fromMinute] = fromTime.split(":").map(Number);
@@ -42,6 +48,18 @@ function hoursBetween(fromTime: string, toTime: string) {
   if ([fromHour, fromMinute, toHour, toMinute].some((value) => Number.isNaN(value))) return 0;
   const diff = (toHour * 60 + toMinute - (fromHour * 60 + fromMinute)) / 60;
   return diff > 0 ? diff : 0;
+}
+
+// PRD Round 20, item B1: the booked period printed on the receipt — the
+// last day of a daily booking, or the From and To time of an hourly one.
+function receiptPeriod(pricingMethod: string | undefined, bookingDate: unknown, startTime: unknown, quantity: number) {
+  const date = toIsoDateString(bookingDate as string | Date | null).slice(0, 10);
+  if (pricingMethod === "daily" && quantity > 1 && date) return { endDate: addDaysIso(date, Math.round(quantity) - 1) };
+  if (pricingMethod === "hourly" && startTime) {
+    const start = String(startTime).slice(0, 5);
+    return { startTime: start, endTime: addHoursToTime(start, quantity) || null };
+  }
+  return {};
 }
 
 function addDaysIso(date: string, days: number) {
@@ -77,8 +95,12 @@ export default function FacilityBookingsPage() {
   const [settleForm, setSettleForm] = useState({ outcome: "returned" as "returned" | "returned_partial" | "forfeited", deductionAmount: "", deductionReason: "", refundMethod: "card" as "cash" | "card", businessDate: today });
   const [depositPrint, setDepositPrint] = useState<DepositReceiptData | null>(null);
   useEffect(() => { const clear = () => setDepositPrint(null); window.addEventListener("afterprint", clear); return () => window.removeEventListener("afterprint", clear); }, []);
+  // PRD Round 20, item B2: the phone comes from the booking's customer
+  // record (the same row the bookings list shows).
+  const customerPhoneForBooking = (bookingId: number) => String((allBookingRows as any[]).find((row) => row.booking.id === bookingId)?.customer?.phone || "") || null;
   const depositReceiptData = (deposit: any, booking: any, kind: "received" | "settled"): DepositReceiptData => ({
-    kind, bookingId: booking.id, facilityName: booking.facilityTypeName, customerName: booking.customerName ?? null, date: kind === "received" ? deposit.businessDate : (deposit.settledDate ?? today),
+    kind, bookingId: booking.id, facilityName: booking.facilityTypeName, customerName: booking.customerName ?? null,
+    customerPhone: customerPhoneForBooking(booking.id), receiptNumber: deposit.id ? depositReceiptNumber(Number(deposit.id)) : null, date: kind === "received" ? deposit.businessDate : (deposit.settledDate ?? today),
     amount: String(deposit.amount), paymentMethod: deposit.paymentMethod, status: deposit.status, refundAmount: deposit.refundAmount, refundMethod: deposit.refundMethod, deductionAmount: deposit.deductionAmount, deductionReason: deposit.deductionReason,
   });
   const printDeposit = (data: DepositReceiptData) => { setDepositPrint(data); requestAnimationFrame(() => requestAnimationFrame(() => window.print())); };
@@ -134,6 +156,9 @@ export default function FacilityBookingsPage() {
   // are editable too (a partner discount added before payment now applies).
   const [editPartnerEntityId, setEditPartnerEntityId] = useState("");
   const [editStartTime, setEditStartTime] = useState("");
+  const [editEndTime, setEditEndTime] = useState("");
+  const [editCustomerPhone, setEditCustomerPhone] = useState("");
+  const [editCustomerHasPhone, setEditCustomerHasPhone] = useState(false);
   const [editNotes, setEditNotes] = useState("");
   const [editingBooking, setEditingBooking] = useState<any>(null);
   const [cancelingBooking, setCancelingBooking] = useState<any>(null);
@@ -158,7 +183,9 @@ export default function FacilityBookingsPage() {
   // (the name field only renders for isNewCustomerFlow, which a match never
   // is) and surfaced the server's raw zod validation error.
   const matchedCustomerUnconfirmed = phoneEntered && !isNewCustomerFlow && Boolean(phoneMatch);
-  const customerInvalid = phoneEntered && (!phoneResolved || (isNewCustomerFlow && !customerName.trim()) || matchedCustomerUnconfirmed);
+  // PRD Round 20, item A2: a facility booking now always needs a customer
+  // name and phone number (an existing customer, or a new one).
+  const customerInvalid = !customerId && (!phoneEntered || !phoneResolved || (isNewCustomerFlow && !customerName.trim()) || matchedCustomerUnconfirmed);
   const useMatchedCustomer = () => { if (phoneMatch) setCustomerId(String(phoneMatch.id)); };
   const changeCustomer = () => { setCustomerId(""); setCustomerName(""); setCustomerPhone(`${COUNTRY_DIAL_CODES[customerCountry] || COUNTRY_DIAL_CODES[DEFAULT_COUNTRY]} `); setCustomerEmail(""); setCustomerCountry(DEFAULT_COUNTRY); };
 
@@ -202,6 +229,8 @@ export default function FacilityBookingsPage() {
       if (pricing && selectedFacility) {
         setCreated({
           facilityName: selectedFacility.name, customerName: (data.customer as any)?.fullName || customerName.trim(), bookingDate: (data.booking as any).bookingDate,
+          customerPhone: (data.customer as any)?.phone || (phoneEntered ? customerPhone.trim() : null),
+          ...receiptPeriod(selectedFacility.pricingMethod, (data.booking as any).bookingDate, (data.booking as any).startTime, quantity),
           durationLabel: selectedFacility.pricingMethod === "daily" ? `${quantity} ${quantity === 1 ? t("facility.day") : t("facility.daysWord")}` : selectedFacility.pricingMethod === "hourly" ? `${quantity.toFixed(2)} ${t("facility.hoursWord")}` : null,
           facilityAmount: pricing.facilityAmount, addons: (pricing.addons as any[]).map((addon) => ({ name: addon.addonServiceName, quantity: addon.quantity, amount: addon.amount })),
           notes: notes.trim() || null, totalAmount: pricing.totalAmount,
@@ -258,16 +287,21 @@ export default function FacilityBookingsPage() {
   // daily facility that's the From/To range, not a single day.
   const conflictFromDate = selectedFacility?.pricingMethod === "daily" ? fromDate : bookingDate;
   const conflictToDate = selectedFacility?.pricingMethod === "daily" ? toDate : bookingDate;
+  const hourlyNew = selectedFacility?.pricingMethod === "hourly";
   const { data: bookingConflict } = trpc.platform.facilityBookings.checkConflict.useQuery(
-    { facilityTypeId: Number(facilityTypeId) || 0, fromDate: conflictFromDate, toDate: conflictToDate },
+    { facilityTypeId: Number(facilityTypeId) || 0, fromDate: conflictFromDate, toDate: conflictToDate, ...(hourlyNew && quantity > 0 ? { startTime: fromTime, hours: quantity } : {}) },
     { enabled: bookingMode === "new" && Boolean(facilityTypeId && conflictFromDate && conflictToDate) },
   );
   // PRD Round 18, item 4.5: the same conflict warning while editing, with
   // the booking's own current slot excluded.
   const editFacility = editingBooking ? facilityTypes.find((entry) => entry.id === editingBooking.facilityTypeId) : null;
   const editToDate = editFacility?.pricingMethod === "daily" && Number(editQuantity) > 0 ? addDaysIso(editDate, Number(editQuantity) - 1) : editDate;
+  // PRD Round 20, item B3: an hourly booking is edited by its start and end
+  // time (the duration follows), with the same overlap check as A1.
+  const editHourly = editFacility?.pricingMethod === "hourly";
+  const editHours = editHourly ? hoursBetween(editStartTime, editEndTime) : 0;
   const { data: editConflict } = trpc.platform.facilityBookings.checkConflict.useQuery(
-    { facilityTypeId: editingBooking?.facilityTypeId || 0, fromDate: editDate, toDate: editToDate, excludeBookingId: editingBooking?.id },
+    { facilityTypeId: editingBooking?.facilityTypeId || 0, fromDate: editDate, toDate: editToDate, excludeBookingId: editingBooking?.id, ...(editHourly && editStartTime && editHours > 0 ? { startTime: editStartTime, hours: editHours } : {}) },
     { enabled: Boolean(editingBookingId && editingBooking && editDate && editToDate) },
   );
   // PRD Round 14 follow-up, item 2: visual availability calendar/timeline —
@@ -283,7 +317,14 @@ export default function FacilityBookingsPage() {
   const showDayInfo = (date: Date) => setDayInfo(dailyAvailability.byDate.get(toIsoDateLocal(date)) || null);
   const dayHasBooking = (date: Date) => dailyAvailability.byDate.has(toIsoDateLocal(date));
   const dayInfoFooter = dayInfo && <div className="border-t border-divider"><BookingInfoList bookings={dayInfo}/></div>;
-  const startEdit = (booking: any) => { setEditingBookingId(booking.id); setEditingBooking(booking); setEditDate(toIsoDateString(booking.bookingDate)); setEditQuantity(String(booking.quantity)); setEditCustomerName(booking.customerName || ""); setEditPartnerEntityId(booking.partnerEntityId ? String(booking.partnerEntityId) : ""); setEditStartTime(booking.startTime || ""); setEditNotes(booking.notes || ""); };
+  const startEdit = (row: any) => {
+    const booking = row.booking;
+    setEditingBookingId(booking.id); setEditingBooking(booking); setEditDate(toIsoDateString(booking.bookingDate)); setEditQuantity(String(booking.quantity));
+    setEditCustomerName(booking.customerName || row.customer?.fullName || ""); setEditPartnerEntityId(booking.partnerEntityId ? String(booking.partnerEntityId) : "");
+    setEditStartTime(booking.startTime || ""); setEditEndTime(booking.startTime ? addHoursToTime(booking.startTime, Number(booking.quantity)) : ""); setEditNotes(booking.notes || "");
+    const existingPhone = String(row.customer?.phone || "");
+    setEditCustomerHasPhone(existingPhone.replace(/\D/g, "").length >= 7); setEditCustomerPhone(existingPhone.replace(/\D/g, "").length >= 7 ? existingPhone : `${COUNTRY_DIAL_CODES[DEFAULT_COUNTRY]} `);
+  };
   // PRD Round 6, item 3: reprint a past facility booking's receipt — data
   // (booking + addons) is already returned by facilityBookings.list, so this
   // mirrors TicketDeskPage's reprintPurchase without needing an extra fetch.
@@ -324,6 +365,8 @@ export default function FacilityBookingsPage() {
     const data: FacilityReceiptData = {
       facilityName: row.booking.facilityTypeName, customerName: row.customer?.fullName || row.booking.customerName || t("facility.noCustomerName"),
       bookingDate: row.booking.bookingDate,
+      customerPhone: row.customer?.phone || null,
+      ...receiptPeriod(facility?.pricingMethod, row.booking.bookingDate, row.booking.startTime, quantity),
       durationLabel: facility?.pricingMethod === "daily" ? `${quantity} ${quantity === 1 ? t("facility.day") : t("facility.daysWord")}` : facility?.pricingMethod === "hourly" ? `${quantity.toFixed(2)} ${t("facility.hoursWord")}` : null,
       facilityAmount: row.booking.facilityAmount, addons: (row.addons as any[]).map((addon: any) => ({ name: addon.addonServiceName, quantity: addon.quantity, amount: addon.amount })),
       notes: row.booking.notes || null, totalAmount: row.booking.totalAmount,
@@ -340,11 +383,16 @@ export default function FacilityBookingsPage() {
   };
   const saveEdit = (booking: any) => {
     const facility = facilityTypes.find((entry) => entry.id === booking.facilityTypeId);
-    if (facility?.pricingMethod !== "fixed" && !(Number(editQuantity) > 0)) return toast.error(t("facility.enterQuantity"));
+    const hourly = facility?.pricingMethod === "hourly";
+    const quantityForEdit = hourly ? editHours : Number(editQuantity);
+    if (facility?.pricingMethod !== "fixed" && !(quantityForEdit > 0)) return toast.error(t(hourly ? "facility.endAfterStart" : "facility.enterQuantity"));
+    if (!editCustomerName.trim() || (!editCustomerHasPhone && editCustomerPhone.replace(/\D/g, "").length < 7)) return toast.error(t("facility.nameAndPhoneRequired"));
+    if (editConflict?.timeOverlap) return toast.error(t("facility.alreadyReserved", { from: editConflict.timeOverlap.from, to: editConflict.timeOverlap.to }));
     updateBooking.mutate({
-      id: booking.id, bookingDate: editDate, quantity: facility?.pricingMethod === "fixed" ? undefined : Number(editQuantity), customerName: editCustomerName.trim(),
+      id: booking.id, bookingDate: editDate, quantity: facility?.pricingMethod === "fixed" ? undefined : quantityForEdit, customerName: editCustomerName.trim(),
       notes: editNotes,
-      ...(facility?.pricingMethod === "hourly" && editStartTime ? { startTime: editStartTime } : {}),
+      ...(!editCustomerHasPhone ? { customerPhone: editCustomerPhone.trim() } : {}),
+      ...(hourly && editStartTime ? { startTime: editStartTime } : {}),
       ...(booking.status === "booking" ? { partnerEntityId: editPartnerEntityId ? Number(editPartnerEntityId) : null } : {}),
     });
   };
@@ -365,7 +413,8 @@ export default function FacilityBookingsPage() {
       if (facilityInvalid) return toast.error(t("facility.chooseFacility"));
       if (quantityInvalid) return toast.error(t("facility.enterQuantity"));
       if (matchedCustomerUnconfirmed && !customerId) return toast.error(t("tickets.confirmMatchedCustomer"));
-      if (customerInvalid) return toast.error(t("tickets.selectCustomerOrWalkIn"));
+      if (customerInvalid) return toast.error(t("facility.nameAndPhoneRequired"));
+      if (bookingConflict?.timeOverlap) return toast.error(t("facility.alreadyReserved", { from: bookingConflict.timeOverlap.from, to: bookingConflict.timeOverlap.to }));
       create.mutate({
         // Client feedback (Round 14 follow-up): a daily facility's actual
         // reservation start is fromDate — the standalone "Date" field below
@@ -444,7 +493,10 @@ export default function FacilityBookingsPage() {
               {selectedFacility && selectedFacility.pricingMethod !== "fixed" && <p className="-mt-2 text-[11px] text-subtle">{selectedFacility.pricingMethod === "daily" ? `${quantity} ${quantity === 1 ? t("facility.day") : t("facility.daysWord")}` : `${quantity.toFixed(2)} ${t("facility.hoursWord")}`} · {t("facility.rateNotEditable")}</p>}
               {selectedFacility?.pricingMethod !== "daily" && <Field label={t("common.date")}><DateField value={bookingDate} onChange={setBookingDate}/></Field>}
               {selectedFacility?.pricingMethod === "hourly" && bookingDate && <HourlyAvailabilityTimeline bookings={facilityAvailability} date={bookingDate}/>}
-              {bookingConflict && <div className="rounded-2xl bg-danger-bg px-4 py-3 text-xs text-danger">
+              {bookingConflict?.timeOverlap && <div className="rounded-2xl bg-danger-bg px-4 py-3 text-xs font-semibold text-danger">
+                {t("facility.alreadyReserved", { from: bookingConflict.timeOverlap.from, to: bookingConflict.timeOverlap.to })} — #{bookingConflict.timeOverlap.referenceNumber} {bookingConflict.timeOverlap.customerName || ""}
+              </div>}
+              {bookingConflict && !hourlyNew && <div className="rounded-2xl bg-danger-bg px-4 py-3 text-xs text-danger">
                 <b className="block font-semibold">{t("facility.conflictWarning")}</b>
                 <span className="mt-1 block">
                   {t("facility.conflictReference")} #{bookingConflict.referenceNumber} — {bookingConflict.customerName || t("facility.noCustomerName")} —{" "}
@@ -460,7 +512,7 @@ export default function FacilityBookingsPage() {
                       <TextField value={customerPhone} onChange={(event) => setCustomerPhone(event.target.value)} inputMode="tel" dir="ltr" placeholder="+968 …" className={attemptedSubmit && customerInvalid && !phoneResolved ? "border-danger ring-1 ring-danger/30" : undefined}/>
                     </Field>
                   </div>
-                  <p className="mt-2 text-[11px] text-subtle">{t("facility.customerOptionalHint")}</p>
+                  <p className="mt-2 text-[11px] text-subtle">{t("facility.customerRequiredHint")}</p>
                   {phoneLookupEnabled && phoneChecking && <p className="mt-2 text-xs text-muted">{t("tickets.checkingPhone")}</p>}
                   {phoneResolved && phoneMatch && <div className={cx("mt-3 flex items-center justify-between gap-3 rounded-2xl px-4 py-3", attemptedSubmit && matchedCustomerUnconfirmed ? "bg-danger-bg ring-1 ring-danger/30" : "bg-success-bg")}><div className="min-w-0"><span className={cx("block text-xs font-semibold", attemptedSubmit && matchedCustomerUnconfirmed ? "text-danger" : "text-success")}>{attemptedSubmit && matchedCustomerUnconfirmed ? t("tickets.confirmMatchedCustomer") : t("tickets.existingCustomerFound")}</span><span className="mt-1 block truncate text-xs text-muted">{phoneMatch.fullName}{phoneMatch.email ? ` · ${phoneMatch.email}` : ""}</span></div><SecondaryButton onClick={useMatchedCustomer}>{t("tickets.useThisCustomer")}</SecondaryButton></div>}
                   {isNewCustomerFlow && <div className="mt-3 grid gap-3">
@@ -506,7 +558,7 @@ export default function FacilityBookingsPage() {
               </div>
               {(() => { const deposit = depositByBooking.get(row.booking.id); if (!deposit && cancelled) return null; return <div className="mt-3 rounded-xl border border-divider bg-white px-3 py-2.5 text-xs">
                 <div className="flex items-center justify-between gap-2"><span className="flex items-center gap-1.5 font-semibold"><KeyRound size={13} className="text-accent"/>{t("deposit.title")}</span>{deposit ? <StatusPill tone={deposit.status === "held" ? "info" : deposit.status === "returned" ? "success" : "warning"}>{t(`deposit.status_${deposit.status}` as TranslationKey)}</StatusPill> : <span className="text-muted">{t("deposit.none")}</span>}</div>
-                {deposit && <div className="mt-1.5 text-muted">{money(deposit.amount)} · {deposit.paymentMethod === "card" ? t("tickets.card") : t("tickets.cash")} · {dateLabel(deposit.businessDate)}{deposit.status !== "held" && <> · {t("deposit.refunded")} {money(deposit.refundAmount)}{Number(deposit.deductionAmount) > 0 ? ` · ${t("deposit.deducted")} ${money(deposit.deductionAmount)}${deposit.deductionReason ? ` (${deposit.deductionReason})` : ""}` : ""}</>}</div>}
+                {deposit && <div className="mt-1.5 text-muted"><span className="font-mono">{depositReceiptNumber(Number(deposit.id))}</span> · {money(deposit.amount)} · {deposit.paymentMethod === "card" ? t("tickets.card") : t("tickets.cash")} · {dateLabel(deposit.businessDate)}{deposit.status !== "held" && <> · {t("deposit.refunded")} {money(deposit.refundAmount)}{Number(deposit.deductionAmount) > 0 ? ` · ${t("deposit.deducted")} ${money(deposit.deductionAmount)}${deposit.deductionReason ? ` (${deposit.deductionReason})` : ""}` : ""}</>}</div>}
                 <div className="mt-2 flex flex-wrap gap-2">
                   {!deposit && !cancelled && <SecondaryButton onClick={() => { setDepositForm({ amount: "", paymentMethod: "card", businessDate: today }); setDepositBooking(row.booking); }}>{t("deposit.add")}</SecondaryButton>}
                   {deposit?.status === "held" && <PrimaryButton onClick={() => { setSettleForm({ outcome: "returned", deductionAmount: "", deductionReason: "", refundMethod: deposit.paymentMethod, businessDate: today }); setSettlingDeposit({ deposit, booking: row.booking }); }}>{t("deposit.settle")}</PrimaryButton>}
@@ -517,7 +569,7 @@ export default function FacilityBookingsPage() {
               <div className="mt-4 flex flex-wrap gap-2 border-t border-divider pt-4">
                 <SecondaryButton onClick={() => reprintBooking(row)} disabled={reprintingId === row.booking.id}><Printer size={14} className="mr-1.5"/>{t("facility.reprintReceipt")}</SecondaryButton>
                 {awaitingPayment && <PrimaryButton onClick={() => { setPaymentMethodForPayment(row.booking.paymentMethod || "card"); setMixedPaymentForPayment(blankMixedPaymentValues); setPaymentAttempted(false); setPayingBooking(row.booking); }}>{t("facility.addPayment")}</PrimaryButton>}
-                {!cancelled && <SecondaryButton onClick={() => (editing ? setEditingBookingId(null) : startEdit(row.booking))}><Pencil size={14} className="mr-1.5"/>{t("facility.editBooking")}</SecondaryButton>}
+                {!cancelled && <SecondaryButton onClick={() => (editing ? setEditingBookingId(null) : startEdit(row))}><Pencil size={14} className="mr-1.5"/>{t("facility.editBooking")}</SecondaryButton>}
                 {!cancelled && <SecondaryButton onClick={() => { setCancelReason(""); setCancelingBooking(row.booking); }} className="text-danger hover:bg-danger-bg"><Ban size={14} className="mr-1.5"/>{t("facility.cancelBooking")}</SecondaryButton>}
                 {cancelled && <SecondaryButton onClick={() => confirmDeleteBooking(row.booking)} disabled={deleteBooking.isPending} className="text-danger hover:bg-danger-bg"><Trash2 size={14} className="mr-1.5"/>{t("facility.deleteBooking")}</SecondaryButton>}
               </div>
@@ -527,16 +579,24 @@ export default function FacilityBookingsPage() {
               </div>}
               {editing && <div className="mt-4 border-t border-divider pt-4">
                 <div className="mb-2 text-[11px] font-semibold uppercase tracking-[.14em] text-subtle">{t("facility.editBooking")}</div>
-                <div className="mb-2"><TextField value={editCustomerName} onChange={(event) => setEditCustomerName(event.target.value)} placeholder={t("facility.purchaserNamePlaceholder")}/></div>
+                <div className="mb-2 grid gap-2 sm:grid-cols-2">
+                  <Field label={t("tickets.fullName")}><TextField value={editCustomerName} onChange={(event) => setEditCustomerName(event.target.value)} placeholder={t("facility.purchaserNamePlaceholder")}/></Field>
+                  <Field label={t("customers.phoneNumber")} hint={editCustomerHasPhone ? t("facility.phoneFromCustomer") : undefined}><TextField value={editCustomerPhone} onChange={(event) => setEditCustomerPhone(event.target.value)} disabled={editCustomerHasPhone} inputMode="tel" dir="ltr" placeholder="+968 …"/></Field>
+                </div>
                 <div className="mb-2 grid gap-2 sm:grid-cols-2">
                   {awaitingPayment && partnerEntities.length > 0 && <Field label={t("tickets.partnerEntity")} hint={t("facility.editPartnerHint")}><SelectField value={editPartnerEntityId} onChange={(event) => setEditPartnerEntityId(event.target.value)}><option value="">{t("facility.noPartner")}</option>{partnerEntities.map((entity: any) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}</SelectField></Field>}
-                  {rowFacility?.pricingMethod === "hourly" && <Field label={t("facility.startTimeLabel")}><TextField type="time" value={editStartTime} onChange={(event) => setEditStartTime(event.target.value)}/></Field>}
+                  {rowFacility?.pricingMethod === "hourly" && <div className="grid grid-cols-2 gap-2 sm:col-span-2">
+                    <Field label={t("facility.fromTime")}><TextField type="time" value={editStartTime} onChange={(event) => setEditStartTime(event.target.value)}/></Field>
+                    <Field label={t("facility.toTime")}><TextField type="time" value={editEndTime} onChange={(event) => setEditEndTime(event.target.value)}/></Field>
+                  </div>}
                 </div>
                 <div className="mb-2"><TextField value={editNotes} onChange={(event) => setEditNotes(event.target.value)} placeholder={t("facility.notesPlaceholder")}/></div>
-                {editConflict && <div className="mb-2 rounded-xl bg-warning-bg px-3 py-2 text-xs text-warning">{t("facility.editConflict", { ref: editConflict.referenceNumber, name: editConflict.customerName || "—" })}</div>}
+                {editConflict?.timeOverlap ? <div className="mb-2 rounded-xl bg-danger-bg px-3 py-2 text-xs font-semibold text-danger">{t("facility.alreadyReserved", { from: editConflict.timeOverlap.from, to: editConflict.timeOverlap.to })} (#{editConflict.timeOverlap.referenceNumber})</div>
+                  : editConflict && rowFacility?.pricingMethod !== "hourly" && <div className="mb-2 rounded-xl bg-warning-bg px-3 py-2 text-xs text-warning">{t("facility.editConflict", { ref: editConflict.referenceNumber, name: editConflict.customerName || "—" })}</div>}
                 <div className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
                   <DateField value={editDate} onChange={setEditDate}/>
-                  {rowFacility && rowFacility.pricingMethod !== "fixed" && <TextField type="number" min={0.5} step={rowFacility.pricingMethod === "hourly" ? "0.5" : "1"} value={editQuantity} onChange={(event) => setEditQuantity(event.target.value)} placeholder={rowFacility.pricingMethod === "daily" ? t("facility.newDurationDays") : t("facility.newDurationHours")}/>}
+                  {rowFacility && rowFacility.pricingMethod === "hourly" && <div className="flex items-center text-xs text-muted">{editHours > 0 ? `${editHours.toFixed(2)} ${t("facility.hoursWord")}` : t("facility.endAfterStart")}</div>}
+                  {rowFacility && rowFacility.pricingMethod === "daily" && <TextField type="number" min={0.5} step={rowFacility.pricingMethod === "hourly" ? "0.5" : "1"} value={editQuantity} onChange={(event) => setEditQuantity(event.target.value)} placeholder={rowFacility.pricingMethod === "daily" ? t("facility.newDurationDays") : t("facility.newDurationHours")}/>}
                   <PrimaryButton onClick={() => saveEdit(row.booking)} pending={updateBooking.isPending}>{t("facility.saveChanges")}</PrimaryButton>
                 </div>
               </div>}

@@ -67,6 +67,8 @@ export default function ManagementReportsPage() {
   const revenueRows = (summary as any[]).filter((row) => row.type === "revenue"); const expenseRows = (summary as any[]).filter((row) => row.type === "expense");
   const totals = useMemo(() => { const revenue = revenueRows.reduce((sum, row) => sum + Number(row.total ?? 0), 0); const vat = revenueRows.reduce((sum, row) => sum + Number(row.vat ?? 0), 0); const expenses = expenseRows.reduce((sum, row) => sum + Number(row.total ?? 0), 0); return { revenue, vat, expenses, net: revenue - expenses }; }, [revenueRows, expenseRows]);
   const { data: revenueRecordsInPeriod = [] } = trpc.platform.finance.revenues.list.useQuery(input);
+  // PRD Round 20, item B8: the printed Revenue Report's Cash / Card split.
+  const { data: byPaymentMethod } = trpc.platform.finance.revenueByPaymentMethod.useQuery(input);
   const { data: revenueCategories = [] } = trpc.platform.finance.revenueCategories.list.useQuery({ includeInactive: false });
   const { data: assetCategories = [] } = trpc.platform.finance.assetCategories.list.useQuery({ includeInactive: false });
   // PRD Round 16, item 6: Cash Flow Status for the same selected period.
@@ -292,6 +294,16 @@ export default function ManagementReportsPage() {
       {printMode === "revenue" && <>
         <p className="report-sub">{t("reports.reportPeriodLabel")}: {from} — {to}</p>
         <ReportSection title={t("finance.revenue")}><ReportStatGrid><ReportStat label={t("finance.totalAmount")} value={money(totals.revenue)}/><ReportStat label={t("reports.transactionsWord")} value={String(detailRows.revenue.length)}/></ReportStatGrid></ReportSection>
+        {byPaymentMethod && <ReportSection title={t("reports.byPaymentMethod")}>
+          <ReportTable headers={[{ label: t("cashierReport.paymentMethod") }, { label: t("reports.transactionsWord"), num: true }, { label: t("vat.netCol"), num: true }, { label: t("vat.vat"), num: true }, { label: t("vat.gross"), num: true }]} rows={[
+            [t("cashierReport.cash"), String(byPaymentMethod.cash.count), money(byPaymentMethod.cash.net), money(byPaymentMethod.cash.vat), money(byPaymentMethod.cash.gross)],
+            [t("cashierReport.card"), String(byPaymentMethod.card.count), money(byPaymentMethod.card.net), money(byPaymentMethod.card.vat), money(byPaymentMethod.card.gross)],
+            ...(byPaymentMethod.bank.count ? [[t("cashierReport.bank"), String(byPaymentMethod.bank.count), money(byPaymentMethod.bank.net), money(byPaymentMethod.bank.vat), money(byPaymentMethod.bank.gross)]] : []),
+            [t("reports.totalRow"), String(byPaymentMethod.total.count), money(byPaymentMethod.total.net), money(byPaymentMethod.total.vat), money(byPaymentMethod.total.gross)],
+          ]}/>
+          <p className="report-sub">{t("reports.byPaymentMethodNote")}</p>
+          {byPaymentMethod.assumedCashCount > 0 && <p className="report-sub">{t("reports.byPaymentMethodAssumedCash", { count: byPaymentMethod.assumedCashCount })}</p>}
+        </ReportSection>}
         <ReportSection title={t("reports.revenueActivity")}>{revenueRows.length ? <ReportTable headers={[{ label: t("reports.revenueStreamsGroup") }, { label: t("finance.amountCol"), num: true }]} rows={revenueRows.map((row: any) => [streamLabel(row.stream), money(row.total)])}/> : <p className="report-sub">{t("reports.noRevenueRecords")}</p>}</ReportSection>
         <ReportSection title={t("reports.ticketRevenueByType")}>{(ticketRevenue as any[]).length ? <ReportTable headers={[{ label: t("tickets.ticketType") }, { label: t("reports.ticketsSoldCol"), num: true }, { label: t("finance.amountCol"), num: true }]} rows={(ticketRevenue as any[]).map((row: any) => [row.ticketTypeName, String(row.ticketCount), money(row.totalAmount)])}/> : <p className="report-sub">{t("reports.noTicketRevenueInPeriod")}</p>}</ReportSection>
         <ReportSection title={t("reports.facilityRevenueByType")}>{(facilityRevenue as any[]).length ? <ReportTable headers={[{ label: t("settings.tabFacilityTypes") }, { label: t("reports.bookingsCol"), num: true }, { label: t("finance.amountCol"), num: true }]} rows={(facilityRevenue as any[]).map((row: any) => [row.facilityTypeName, String(row.bookingCount), money(row.totalAmount)])}/> : <p className="report-sub">{t("reports.noFacilityRevenueInPeriod")}</p>}</ReportSection>

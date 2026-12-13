@@ -15,6 +15,13 @@ export type FacilityReceiptData = {
   customerName: string;
   bookingDate: string;
   durationLabel: string | null;
+  // PRD Round 20, item B1: the customer's phone number and the booked
+  // period — the last day of a multi-day booking, or the From and To time
+  // of an hourly one. Optional, so a receipt without them prints as before.
+  customerPhone?: string | null;
+  endDate?: string | null;
+  startTime?: string | null;
+  endTime?: string | null;
   // The already-discounted facility line amount (unchanged meaning —
   // other pricing logic elsewhere already reads this as the discounted
   // figure). The receipt itself now shows the pre-discount base price by
@@ -74,7 +81,15 @@ export function FacilityReceiptTicket({ data }: { data: FacilityReceiptData }) {
 
       <table><tbody>
         <tr><td className="label">الاسم / Name</td><td className="value">{data.customerName || "—"}</td></tr>
-        <tr><td className="label">التاريخ / Date</td><td className="value">{dayMonthYear(data.bookingDate)}</td></tr>
+        {data.customerPhone && <tr><td className="label">الهاتف / Phone</td><td className="value" dir="ltr">{data.customerPhone}</td></tr>}
+        {data.endDate && data.endDate !== data.bookingDate
+          ? <>
+            <tr><td className="label">من تاريخ / From</td><td className="value">{dayMonthYear(data.bookingDate)}</td></tr>
+            <tr><td className="label">إلى تاريخ / To</td><td className="value">{dayMonthYear(data.endDate)}</td></tr>
+          </>
+          : <tr><td className="label">التاريخ / Date</td><td className="value">{dayMonthYear(data.bookingDate)}</td></tr>}
+        {data.startTime && <tr><td className="label">من الساعة / Time from</td><td className="value" dir="ltr">{data.startTime}</td></tr>}
+        {data.startTime && data.endTime && <tr><td className="label">إلى الساعة / Time to</td><td className="value" dir="ltr">{data.endTime}</td></tr>}
         <tr><td className="label">المرفق / Facility</td><td className="value">{data.facilityName}</td></tr>
         {data.durationLabel && <tr><td className="label">المدة / Duration</td><td className="value">{data.durationLabel}</td></tr>}
       </tbody></table>

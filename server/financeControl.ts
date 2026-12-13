@@ -2,7 +2,7 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import {
   accountMovements, assetRecords, attachments, expenseRecords, facilityBookings, financeAuditLog, financeEntries, financeSettlements, pettyCashSpends, revenueRecords, systemSettings, ticketPurchases, users,
 } from "../drizzle/schema";
-import { getDb } from "./db";
+import { getDb, userDisplayNameSql } from "./db";
 import { getCashFlowStatus } from "./ticketingDb";
 import { minorToMoney, moneyToMinor } from "./ticketingRules";
 
@@ -39,7 +39,7 @@ export async function listFinanceAudit(filters: { from?: string; to?: string; us
   if (filters.to) conditions.push(sql`DATE(CONVERT_TZ(${financeAuditLog.createdAt}, '+00:00', '+04:00')) <= ${filters.to}`);
   if (filters.userId) conditions.push(eq(financeAuditLog.userId, filters.userId));
   if (filters.action) conditions.push(eq(financeAuditLog.action, filters.action));
-  const base = db.select({ entry: financeAuditLog, userName: users.name }).from(financeAuditLog)
+  const base = db.select({ entry: financeAuditLog, userName: userDisplayNameSql() }).from(financeAuditLog)
     .leftJoin(users, eq(financeAuditLog.userId, users.id))
     .orderBy(desc(financeAuditLog.createdAt), desc(financeAuditLog.id)).limit(2000);
   const rows = await (conditions.length ? base.where(and(...conditions)) : base);
@@ -186,7 +186,7 @@ export async function listAccountMovements(from?: string, to?: string) {
   const conditions: any[] = [];
   if (from) conditions.push(sql`${accountMovements.businessDate} >= ${from}`);
   if (to) conditions.push(sql`${accountMovements.businessDate} <= ${to}`);
-  const base = db.select({ movement: accountMovements, createdByName: users.name }).from(accountMovements)
+  const base = db.select({ movement: accountMovements, createdByName: userDisplayNameSql() }).from(accountMovements)
     .leftJoin(users, eq(accountMovements.createdBy, users.id))
     .orderBy(desc(accountMovements.businessDate), desc(accountMovements.id));
   const rows = await (conditions.length ? base.where(and(...conditions)) : base);

@@ -40,7 +40,7 @@ import {
   listFacilityTypes, getFacilityType, createFacilityType, updateFacilityType, deleteFacilityType,
   listAddonServices, getAddonService, createAddonService, updateAddonService, deleteAddonService,
   findOrCreateRevenueCategoryForFacility, createFacilityBooking, listFacilityBookings, listFacilityBookingAddons, getFacilityBooking, addFacilityBookingAddons, updateFacilityBookingDetails, cancelFacilityBooking, deleteFacilityBooking,
-  addFacilityBookingPayment, autoCancelOverdueFacilityBookings, findFacilityBookingConflict, listFacilityBookingsForFacility, getUserDisplayName,
+  addFacilityBookingPayment, autoCancelOverdueFacilityBookings, findFacilityBookingConflict, findHourlyFacilityOverlap, listFacilityBookingsForFacility, getUserDisplayName, fillMissingGuestPhone, getRevenueByPaymentMethod, deleteVisitorCategory,
   listPrdTicketPurchases, listPrdTicketLines, getCustomerById, refundPrdTicketPurchase, deletePrdTicketPurchase, getPrdTicketPurchase,
   listExpenseAdjustments, createExpenseAdjustment, createExpenseTransfer, getExpenseCategoryBalances,
   listRevenueCategories, createRevenueCategory, updateRevenueCategory, deleteRevenueCategory, getRevenueCategory,
@@ -57,6 +57,7 @@ import {
 } from "../ticketingDb";
 import { applyFacilityDiscount, calculateFacilityFees, calculateFacilityLineAmount, calculateFacilityVat, calculatePrdPurchasePricing, calculateTicketPricing, extractTicketToken, isPositiveMoney, MAX_TICKETS_PER_PURCHASE, minorToMoney, moneyToMinor, percentageToBasisPoints } from "../ticketingRules";
 import { normalizeRateCode } from "../rateCatalogRules";
+import { hasPhoneNumber, NAME_AND_PHONE_REQUIRED_MESSAGE, overlapMessage } from "../facilityBookingRules";
 import { assertNotInSettledPeriod, getVatSettings, SettledPeriodError, writeFinanceAudit, snapshotLedgerRecord, findPettyCashSpendForExpense, changePaymentMethod, createAccountTransfer, createAccountAdjustment, listAccountMovements, listFinanceAudit, getAccountBalancesAsAt, ADJUSTMENT_CATEGORIES } from "../financeControl";
 import { createRestoreRequest, getRestoreRequest, isRestoreSupportUser, listRestoreRequests, updateRestoreRequest } from "../backup";
 import { publicTicketUrl, requestOrigin } from "../ticketUrl";
@@ -91,6 +92,23 @@ const FINANCE_ROLES = ["staff", "manager", "admin", "super_admin"];
 const financeProcedure = protectedProcedure.use(({ ctx, next }) => {
   if (!FINANCE_ROLES.includes(ctx.user.role))
     throw new TRPCError({ code: "FORBIDDEN", message: "Finance access required" });
+  return next({ ctx });
+});
+
+// PRD Round 20, item B7: the Accountant (role "staff") gets the Petty Cash
+// screen and the admin's "Send a top-up" pop-up. Creating or editing a
+// custodian's account, adjusting a balance and deleting a spend stay with
+// the roles that had them before.
+const PETTY_CASH_VIEW_ROLES = ["staff", "manager", "admin", "super_admin"];
+const pettyCashViewProcedure = protectedProcedure.use(({ ctx, next }) => {
+  if (!PETTY_CASH_VIEW_ROLES.includes(ctx.user.role))
+    throw new TRPCError({ code: "FORBIDDEN", message: "Accountant, manager or admin required" });
+  return next({ ctx });
+});
+const PETTY_CASH_TOP_UP_ROLES = ["staff", "admin", "super_admin"];
+const pettyCashTopUpProcedure = protectedProcedure.use(({ ctx, next }) => {
+  if (!PETTY_CASH_TOP_UP_ROLES.includes(ctx.user.role))
+    throw new TRPCError({ code: "FORBIDDEN", message: "Accountant or admin required" });
   return next({ ctx });
 });
 
@@ -215,6 +233,29 @@ async function resolvePrdPricing(linesInput: Array<z.infer<typeof prdLineInput>>
     overrideDiscountByTicketType,
   });
   return { lines, tiers, fees, pricing, partnerEntity, overrideDiscountByTicketType };
+}
+
+// PRD Round 20, item A1: the overlap check and the insert/update for one
+// facility run one at a time, so two cashiers pressing "Confirm" for the
+// same slot at the same moment cannot both pass the check. The app runs as
+// a single Node process, so an in-process queue per facility is enough.
+const facilityBookingQueues = new Map<number, Promise<unknown>>();
+async function withFacilityLock<T>(facilityTypeId: number, task: () => Promise<T>): Promise<T> {
+  const previous = facilityBookingQueues.get(facilityTypeId) ?? Promise.resolve();
+  const run = previous.catch(() => undefined).then(task);
+  facilityBookingQueues.set(facilityTypeId, run);
+  try {
+    return await run;
+  } finally {
+    if (facilityBookingQueues.get(facilityTypeId) === run) facilityBookingQueues.delete(facilityTypeId);
+  }
+}
+
+async function assertNoHourlyOverlap(facilityTypeId: number, bookingDate: string, startTime: string | null | undefined, hours: number, excludeBookingId?: number) {
+  if (!startTime) return;
+  await autoCancelOverdueFacilityBookings();
+  const overlap = await findHourlyFacilityOverlap(facilityTypeId, bookingDate, startTime, hours, excludeBookingId);
+  if (overlap) throw new TRPCError({ code: "CONFLICT", message: overlapMessage(overlap.from, overlap.to, overlap.referenceNumber) });
 }
 
 async function resolveFacilityBookingPricing(input: { facilityTypeId: number; quantity: number; addons: Array<{ addonServiceId: number; quantity: number }>; partnerEntityId?: number }) {
@@ -567,10 +608,21 @@ export const platformRouter = router({
       maxPerBooking: z.number().int().positive().nullable().optional(), countsTowardGroupDiscount: z.boolean().optional(),
     })).mutation(async ({ input, ctx }) => {
       const { id, ...rest } = input;
+      // PRD Round 20, item B11: a removed (archived) category stays removed.
+      if (rest.isActive === true && (await listVisitorCategories(true)).find((entry) => entry.id === id)?.archivedAt) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "This visitor category was removed and is kept only for old tickets" });
+      }
       const category = await updateVisitorCategory(id, rest);
       if (!category) throw new TRPCError({ code: "NOT_FOUND", message: "Visitor category was not found" });
       await logActivity(ctx.user.id, "visitor_category.update", "visitor_category", id, JSON.stringify(rest));
       return category;
+    }),
+    // PRD Round 20, item B11: Admin only (Admin Operations and Super Admin).
+    delete: configAdminProcedure.input(z.object({ id: z.number().int().positive() })).mutation(async ({ input, ctx }) => {
+      const result = await deleteVisitorCategory(input.id);
+      if (!result) throw new TRPCError({ code: "NOT_FOUND", message: "Visitor category was not found" });
+      await logActivity(ctx.user.id, "visitor_category.delete", "visitor_category", input.id, `${result.code}:${result.archived ? "archived" : "deleted"}`);
+      return result;
     }),
   }),
   ticketPrices: router({
@@ -758,9 +810,10 @@ export const platformRouter = router({
 
   facilityBookings: router({
     catalog: protectedProcedure.query(async () => ({ facilityTypes: await listFacilityTypes(false), addonServices: await listAddonServices(false), partnerEntities: await listPartnerEntities(false) })),
-    list: protectedProcedure.input(z.object({ from: z.string().optional(), to: z.string().optional(), query: z.string().optional() }).optional()).query(async ({ input, ctx }) => {
+    list: protectedProcedure.input(z.object({ from: z.string().optional(), to: z.string().optional(), query: z.string().optional(), createdBy: z.number().int().positive().optional() }).optional()).query(async ({ input, ctx }) => {
       await autoCancelOverdueFacilityBookings();
-      const rows = await listFacilityBookings(input?.from, input?.to, input?.query, isCashier(ctx.user.role) ? ctx.user.id : undefined);
+      // PRD Round 20, item B9: createdBy narrows to one cashier's bookings.
+      const rows = await listFacilityBookings(input?.from, input?.to, input?.query, isCashier(ctx.user.role) ? ctx.user.id : input?.createdBy);
       return Promise.all((rows as any[]).map(async (row) => ({ booking: row.booking, customer: row.customer, cancelledByName: row.cancelledByName, addons: await listFacilityBookingAddons(row.booking.id) })));
     }),
     get: protectedProcedure.input(z.object({ id: z.number().int().positive() })).query(async ({ input, ctx }) => {
@@ -780,17 +833,24 @@ export const platformRouter = router({
       // PRD Round 18, item 4.5: when an existing booking is edited, its own
       // current slot is never reported as a conflict with itself.
       excludeBookingId: z.number().int().positive().optional(),
+      // PRD Round 20, item A1: for an hourly facility the screen also sends
+      // the wanted time, and gets back the booking that blocks it (if any).
+      startTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+      hours: z.number().positive().optional(),
     })).query(async ({ input }) => {
       await autoCancelOverdueFacilityBookings();
       const conflict = await findFacilityBookingConflict(input.facilityTypeId, input.fromDate, input.toDate, input.excludeBookingId);
       if (!conflict) return null;
+      const timeOverlap = input.startTime && input.hours
+        ? await findHourlyFacilityOverlap(input.facilityTypeId, input.fromDate, input.startTime, input.hours, input.excludeBookingId)
+        : null;
       const facility = await getFacilityType(input.facilityTypeId);
       const hoursRemaining = conflict.booking.status === "booking" && facility?.autoCancelEnabled
         ? Math.max(0, facility.autoCancelHours - (Date.now() - new Date(conflict.booking.createdAt).getTime()) / 3_600_000)
         : null;
       return {
         referenceNumber: conflict.booking.id, customerName: conflict.customer?.fullName || conflict.booking.customerName || null,
-        status: conflict.booking.status, hoursRemaining,
+        status: conflict.booking.status, hoursRemaining, timeOverlap,
       };
     }),
     // PRD Round 14 follow-up, item 2: the visual availability calendar
@@ -832,7 +892,17 @@ export const platformRouter = router({
       notes: z.string().max(1000).optional(),
       partnerEntityId: z.number().int().positive().optional(),
     })).mutation(async ({ input, ctx }) => {
+      // PRD Round 20, item A2: name and phone are required. An existing
+      // customer brings both from the Customer Directory.
+      const existingCustomer = input.customerId ? await getCustomerById(input.customerId) : undefined;
+      if (input.customerId && !existingCustomer) throw new TRPCError({ code: "BAD_REQUEST", message: "Selected customer was not found" });
+      const nameForBooking = existingCustomer ? existingCustomer.fullName : input.customerName?.trim();
+      const phoneForBooking = existingCustomer ? existingCustomer.phone : input.customerPhone?.trim();
+      if (!nameForBooking?.trim() || !hasPhoneNumber(phoneForBooking)) throw new TRPCError({ code: "BAD_REQUEST", message: NAME_AND_PHONE_REQUIRED_MESSAGE });
       const resolved = await resolveFacilityBookingPricing(input);
+      if (resolved.facility.pricingMethod === "hourly" && !input.startTime) throw new TRPCError({ code: "BAD_REQUEST", message: "Enter the start time for an hourly booking. / أدخل وقت البدء للحجز بالساعة." });
+      return withFacilityLock(resolved.facility.id, async () => {
+      if (resolved.facility.pricingMethod === "hourly") await assertNoHourlyOverlap(resolved.facility.id, input.bookingDate, input.startTime, resolved.facilityQuantity);
       // PRD Round 4, Section 9.3: same phone-first pattern as Ticket Desk —
       // an existing customerId is used as-is, a name+phone with no id
       // creates a new guest record, and neither leaves the booking with no
@@ -848,6 +918,7 @@ export const platformRouter = router({
       });
       await logActivity(ctx.user.id, "facility_booking.create", "facility_booking", booking.id, `${resolved.facility.code}:${booking.totalAmount}`);
       return { booking, customer, addons: await listFacilityBookingAddons(booking.id) };
+      });
     }),
     // PRD Round 4, Section 9.2: edit an existing confirmed booking's date
     // and, for daily/hourly facilities, its duration — the facility, partner
@@ -865,13 +936,23 @@ export const platformRouter = router({
       partnerEntityId: z.number().int().positive().nullable().optional(),
       startTime: z.string().regex(/^\d{2}:\d{2}$/).nullable().optional(),
       notes: z.string().max(1000).optional(),
+      // PRD Round 20, item A2: only needed when the booking's customer has
+      // no phone number yet (old bookings); an existing number is kept.
+      customerPhone: z.string().trim().max(32).optional(),
     })).mutation(async ({ input, ctx }) => {
-      const booking = await getFacilityBooking(input.id);
-      if (!booking) throw new TRPCError({ code: "NOT_FOUND", message: "Facility booking was not found" });
+      const existing = await getFacilityBooking(input.id);
+      if (!existing) throw new TRPCError({ code: "NOT_FOUND", message: "Facility booking was not found" });
+      return withFacilityLock(existing.facilityTypeId, async () => {
+      const booking = (await getFacilityBooking(input.id))!;
       assertOwnTransaction(ctx.user, booking.createdBy);
       if (booking.status === "cancelled") throw new TRPCError({ code: "BAD_REQUEST", message: "This booking has been cancelled and can no longer be edited" });
       const facility = await getFacilityType(booking.facilityTypeId);
       if (!facility) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "This booking's facility is missing" });
+      // PRD Round 20, item A2: an edit must leave the booking with a name and a phone number.
+      const linkedCustomer = booking.customerId ? await getCustomerById(booking.customerId) : undefined;
+      const finalName = (input.customerName !== undefined ? input.customerName : (booking.customerName || linkedCustomer?.fullName || "")).trim();
+      const needsPhone = !hasPhoneNumber(linkedCustomer?.phone);
+      if (!finalName || (needsPhone && !hasPhoneNumber(input.customerPhone))) throw new TRPCError({ code: "BAD_REQUEST", message: NAME_AND_PHONE_REQUIRED_MESSAGE });
       const partnerChanged = input.partnerEntityId !== undefined && (input.partnerEntityId ?? null) !== (booking.partnerEntityId ?? null);
       // Once paid, the price is settled: partner changes go through the
       // General Ledger amend rules instead (Round 18, item 4.4).
@@ -890,6 +971,14 @@ export const platformRouter = router({
       const discountPercentage = partnerChanged ? partnerFields.discountPercentage ?? null : booking.discountPercentage;
       const quantity = facility.pricingMethod === "fixed" ? 1 : (input.quantity ?? Number(booking.quantity));
       if (facility.pricingMethod !== "fixed" && !(quantity > 0)) throw new TRPCError({ code: "BAD_REQUEST", message: "Enter a valid duration" });
+      // PRD Round 20, items A1 / B3: the edited time must not overlap another active booking (this one is ignored).
+      if (facility.pricingMethod === "hourly") await assertNoHourlyOverlap(facility.id, input.bookingDate, input.startTime !== undefined ? input.startTime : booking.startTime, quantity, booking.id);
+      let customerIdUpdate: number | undefined;
+      if (needsPhone) {
+        const phone = input.customerPhone!.trim();
+        if (linkedCustomer) await fillMissingGuestPhone(linkedCustomer.id, phone);
+        else customerIdUpdate = ((await getCustomerByPhone(phone)) ?? (await createGuest({ fullName: finalName, phone } as any))).id;
+      }
       const fullFacilityAmount = calculateFacilityLineAmount(String(facility.rate), quantity);
       const { discountedAmount: facilityAmount } = applyFacilityDiscount(fullFacilityAmount, discountPercentage as any);
       const { vatAmount: facilityVatAmount } = calculateFacilityVat(facilityAmount, facility.applyVat, String(facility.vatPercent));
@@ -908,11 +997,13 @@ export const platformRouter = router({
         customerName: input.customerName !== undefined ? (input.customerName || null) : undefined,
         startTime: input.startTime !== undefined ? input.startTime : undefined,
         notes: input.notes !== undefined ? (input.notes.trim() || null) : undefined,
+        customerId: customerIdUpdate,
         ...partnerFields,
       });
       await refreshVatForReference(["facility_booking", "facility_booking_addon"], input.id);
       await logActivity(ctx.user.id, "facility_booking.update", "facility_booking", input.id, `${input.bookingDate}:${totalAmount}${partnerChanged ? `:partner=${partnerFields.partnerEntityName ?? "none"}` : ""}`);
       return { booking: updated, addons: await listFacilityBookingAddons(updated.id) };
+      });
     }),
     // PRD Round 18, item 7.1: security deposits — held for the visitor, never
     // revenue or VAT. Recording and a full return by anyone handling
@@ -1135,7 +1226,10 @@ export const platformRouter = router({
       const resolved = await resolvePrdPricing(input.lines, input.partnerEntityId);
       return { ...resolved.pricing, partnerEntity: resolved.partnerEntity, partnerDiscountByTicketType: resolved.overrideDiscountByTicketType ?? null };
     }),
-    purchaseList: protectedProcedure.input(z.object({ query: z.string().optional(), from: z.string().optional(), to: z.string().optional() }).optional()).query(({ input, ctx }) => listPrdTicketPurchases(input?.query, input?.from, input?.to, isCashier(ctx.user.role) ? ctx.user.id : undefined)),
+    // PRD Round 20, item B9: issuedBy narrows the list to one cashier's
+    // purchases (the admin's per-cashier report). A cashier still only ever
+    // sees their own, whatever is sent.
+    purchaseList: protectedProcedure.input(z.object({ query: z.string().optional(), from: z.string().optional(), to: z.string().optional(), issuedBy: z.number().int().positive().optional() }).optional()).query(({ input, ctx }) => listPrdTicketPurchases(input?.query, input?.from, input?.to, isCashier(ctx.user.role) ? ctx.user.id : input?.issuedBy)),
     purchaseLines: protectedProcedure.input(z.object({ purchaseId: z.number().int().positive() })).query(async ({ input, ctx }) => {
       if (isCashier(ctx.user.role)) assertOwnTransaction(ctx.user, (await getPrdTicketPurchase(input.purchaseId))?.issuedBy);
       return listPrdTicketLines(input.purchaseId);
@@ -1501,6 +1595,9 @@ export const platformRouter = router({
     list: managerProcedure.input(z.object({
       from: z.string().optional(), to: z.string().optional(), stream: z.string().optional(), descriptionPrefix: z.string().optional(),
     })).query(({ input }) => listFinanceEntries(input.from, input.to, input.stream, input.descriptionPrefix)),
+    // PRD Round 20, item B8: the Revenue Report's Cash / Card / Bank split.
+    revenueByPaymentMethod: managerProcedure.input(z.object({ from: dateInput, to: dateInput }))
+      .query(({ input }) => getRevenueByPaymentMethod(input.from, input.to)),
     create: managerProcedure.input(z.object({
       date: z.string(), stream: z.enum(["rooms", "aqua_park", "fnb", "extras"]),
       type: z.enum(["revenue", "expense"]).default("revenue"),
@@ -2141,7 +2238,7 @@ export const platformRouter = router({
     // under the "Petty Cash" expense category, so it reduces the
     // Revenue-vs-Expense Net Result like any other real expense.
     pettyCashFunds: router({
-      list: managerProcedure.query(() => listPettyCashFundsWithBalances()),
+      list: pettyCashViewProcedure.query(() => listPettyCashFundsWithBalances()),
       // PRD Round 6, Section 1: no initial balance at creation — a custodian
       // starts at 0.000 and is funded afterward through "Send a top-up",
       // so every allocation (including the first one) is logged the same
@@ -2186,7 +2283,7 @@ export const platformRouter = router({
       // PRD Round 5: a discrete, timestamped log of every top-up the Admin
       // sends to a custodian's fund — alongside updateAmount's raw (unlogged)
       // overwrite, which stays available for correcting a mistake.
-      allocate: configAdminProcedure.input(z.object({
+      allocate: pettyCashTopUpProcedure.input(z.object({
         id: z.number().int().positive(), amount: z.string().refine(isPositiveMoney, "Enter a positive amount with up to three decimals"), note: z.string().max(256).optional(),
       })).mutation(async ({ input, ctx }) => {
         const fund = await getPettyCashFund(input.id);
@@ -2195,14 +2292,14 @@ export const platformRouter = router({
         await logActivity(ctx.user.id, "petty_cash_fund.allocate", "petty_cash_fund", input.id, input.amount);
         return result;
       }),
-      allocationsFor: managerProcedure.input(z.object({ fundId: z.number().int().positive() })).query(({ input }) => listPettyCashAllocations(input.fundId)),
+      allocationsFor: pettyCashViewProcedure.input(z.object({ fundId: z.number().int().positive() })).query(({ input }) => listPettyCashAllocations(input.fundId)),
       mineAllocations: protectedProcedure.query(async ({ ctx }) => {
         if (ctx.user.role !== "petty_cash") return [];
         const fund = await getPettyCashFundByCustodian(ctx.user.id);
         if (!fund) return [];
         return listPettyCashAllocations(fund.id);
       }),
-      spendsFor: managerProcedure.input(z.object({ fundId: z.number().int().positive() })).query(({ input }) => listPettyCashSpends(input.fundId)),
+      spendsFor: pettyCashViewProcedure.input(z.object({ fundId: z.number().int().positive() })).query(({ input }) => listPettyCashSpends(input.fundId)),
       mine: protectedProcedure.query(async ({ ctx }) => {
         if (ctx.user.role !== "petty_cash") return null;
         const fund = await getPettyCashFundByCustodian(ctx.user.id);
@@ -2377,8 +2474,8 @@ export const platformRouter = router({
         await linkStaffToUser(input.staffId, input.userId);
         await logActivity(ctx.user.id, "admin.staff.link", "staff_profile", input.staffId);
       }),
-    activityLog: superAdminProcedure.input(z.object({ limit: z.number().int().min(1).max(200).default(50) }))
-      .query(({ input }) => getActivityLog(input.limit)),
+    activityLog: superAdminProcedure.input(z.object({ limit: z.number().int().min(1).max(500).default(50), from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(), to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(), userId: z.number().int().positive().optional() }))
+      .query(({ input }) => getActivityLog(input.limit, { from: input.from, to: input.to, userId: input.userId })),
     populateQa: superAdminProcedure.mutation(async ({ ctx }) => {
       const today = new Date().toISOString().slice(0, 10);
       const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);

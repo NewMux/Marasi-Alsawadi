@@ -495,9 +495,19 @@ export async function createWorkbookImport(data: typeof workbookImports.$inferIn
 }
 
 // ─── Admin ────────────────────────────────────────────────────────────────────
+// PRD Round 20, item A5: deleted accounts never appear in a list or selection.
 export async function listUsers() {
   const db = await getDb(); if (!db) return [];
-  return db.select().from(users).orderBy(users.name);
+  return db.select().from(users).where(isNull(users.deletedAt)).orderBy(users.name);
+}
+
+/**
+ * PRD Round 20, item A5: the name to show for a user in history — the full
+ * name (or the username when there is none), with "(deleted)" once the
+ * account is deleted. Pass the joined users table (or an alias of it).
+ */
+export function userDisplayNameSql(table: { id: any; name: any; username: any; deletedAt: any } = users) {
+  return sql<string | null>`CASE WHEN ${table.id} IS NULL THEN NULL WHEN ${table.deletedAt} IS NOT NULL THEN CONCAT(COALESCE(NULLIF(${table.name}, ''), ${table.username}, CONCAT('#', ${table.id})), ' (deleted)') ELSE COALESCE(NULLIF(${table.name}, ''), ${table.username}) END`;
 }
 export async function getUserById(id: number) {
   const db = await getDb(); if (!db) return undefined;
@@ -508,10 +518,13 @@ export async function getUserById(id: number) {
 // account can't be used between the two statements; historical records
 // that reference this user by id (createdBy, issuedBy, ...) are kept as-is
 // and simply show a "deleted user" fallback name.
+// PRD Round 20, item A5: "delete" keeps the row so history keeps the name.
+// The account can no longer sign in (disabled, no password, sessions gone)
+// and is hidden from every list; the username stays reserved.
 export async function deleteLocalUser(id: number) {
   const db = await getDb(); if (!db) throw new Error("no db");
   await db.delete(userSessions).where(eq(userSessions.userId, id));
-  await db.delete(users).where(eq(users.id, id));
+  await db.update(users).set({ isActive: false, passwordHash: null, deletedAt: new Date() } as any).where(eq(users.id, id));
 }
 export async function updateUserRole(id: number, role: "staff" | "manager" | "admin" | "guard" | "super_admin" | "petty_cash" | "cashier") {
   const db = await getDb(); if (!db) throw new Error("no db");
@@ -521,11 +534,27 @@ export async function linkStaffToUser(staffId: number, userId: number) {
   const db = await getDb(); if (!db) throw new Error("no db");
   await db.update(staffProfiles).set({ userId }).where(eq(staffProfiles.id, staffId));
 }
-export async function getActivityLog(limit = 50) {
+// PRD Round 20, item B10: optional date range (Oman business days, given
+// as YYYY-MM-DD) and user filters.
+export async function getActivityLog(limit = 50, filters: { from?: string; to?: string; userId?: number } = {}) {
   const db = await getDb(); if (!db) return [];
-  return db.select({ l: activityLog, u: users })
+  const conditions: any[] = [];
+  // Same Oman-day convention as the Finance audit log (financeControl.ts).
+  if (filters.from) conditions.push(sql`DATE(CONVERT_TZ(${activityLog.createdAt}, '+00:00', '+04:00')) >= ${filters.from}`);
+  if (filters.to) conditions.push(sql`DATE(CONVERT_TZ(${activityLog.createdAt}, '+00:00', '+04:00')) <= ${filters.to}`);
+  if (filters.userId) conditions.push(eq(activityLog.userId, filters.userId));
+  // PRD Round 20, item A5: only the name is needed (the whole users row,
+  // password hash included, used to be sent), "(deleted)" when deleted.
+  const base = db.select({ l: activityLog, u: { id: users.id, name: userDisplayNameSql(), username: users.username } })
     .from(activityLog)
-    .leftJoin(users, eq(activityLog.userId, users.id))
-    .orderBy(desc(activityLog.createdAt))
-    .limit(limit);
+    .leftJoin(users, eq(activityLog.userId, users.id));
+  const rows = await (conditions.length ? base.where(and(...conditions)) : base).orderBy(desc(activityLog.createdAt)).limit(limit);
+  // Accounts deleted before Round 20 were removed outright. Their name is
+  // recovered from the "admin.user.delete" entry, which recorded it.
+  const missingIds = Array.from(new Set(rows.filter((row) => row.l.userId && !row.u?.id).map((row) => row.l.userId!)));
+  if (!missingIds.length) return rows;
+  const deletions = await db.select({ entityId: activityLog.entityId, details: activityLog.details }).from(activityLog)
+    .where(and(eq(activityLog.action, "admin.user.delete"), sql`${activityLog.entityId} IN (${sql.join(missingIds.map((id) => sql`${id}`), sql`, `)})`));
+  const nameById = new Map(deletions.map((row) => [row.entityId, `${String(row.details || "").split(":")[0] || `#${row.entityId}`} (deleted)`]));
+  return rows.map((row) => row.l.userId && !row.u?.id ? { ...row, u: { id: row.l.userId, name: nameById.get(row.l.userId) ?? `#${row.l.userId} (deleted)`, username: null } } : row);
 }

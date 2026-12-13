@@ -3,7 +3,7 @@ import { toast } from "sonner";
 import { ChevronDown, ChevronUp, Edit3, FileText, LogOut, Plus, Receipt, Scale, Send, Trash2, UserPlus, Wallet } from "lucide-react";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { trpc } from "@/lib/trpc";
-import { DateField, EmptyState, Field, LoadingState, MetricCard, PageHeader, PrimaryButton, SecondaryButton, SelectField, StatusPill, Surface, TableFrame, TableHeader, TableRow, TextField } from "@/components/MarasiUI";
+import { DateField, EmptyState, Field, LoadingState, MetricCard, PageHeader, PrimaryButton, SearchField, SecondaryButton, SelectField, StatusPill, Surface, TableFrame, TableHeader, TableRow, TextField } from "@/components/MarasiUI";
 import { printReport, ReportDocument, ReportSection, ReportStat, ReportStatGrid, ReportTable } from "@/components/PrintableReport";
 import { categoryOptionLabel, orderCategoriesAsTree } from "@/lib/categoryTree";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -11,6 +11,7 @@ import { LanguageToggle } from "@/contexts/LanguageContext";
 import { useT } from "@/lib/i18n";
 import marasiLogoIcon from "@/assets/marasi-logo-icon.webp";
 import { omanToday } from "@/lib/omanDate";
+import { buildPettyCashTransactions, matchesPettyCashSearch, pettyCashDayReport, pettyCashReportDates } from "@/lib/pettyCashTransactions";
 
 const today = omanToday();
 const money = (value: unknown) => `OMR ${Number(value || 0).toLocaleString("en-OM", { minimumFractionDigits: 3, maximumFractionDigits: 3 })}`;
@@ -99,6 +100,10 @@ function CustodianView() {
   const { user } = useAuth();
   const [spendForm, setSpendForm] = useState({ ...blankSpend });
   const [editingSpend, setEditingSpend] = useState<any>(null);
+  // PRD Round 20, items B4–B6: search, "show all" and the report date.
+  const [search, setSearch] = useState("");
+  const [showAll, setShowAll] = useState(false);
+  const [reportDate, setReportDate] = useState("");
   const categoryOptions = useExpenseCategoryOptions();
   const { data: mine, isLoading } = trpc.platform.finance.pettyCashFunds.mine.useQuery();
   const { data: spends = [], isLoading: spendsLoading } = trpc.platform.finance.pettyCashFunds.mineSpends.useQuery();
@@ -107,11 +112,18 @@ function CustodianView() {
     onSuccess: () => {
       utils.platform.finance.pettyCashFunds.mine.invalidate();
       utils.platform.finance.pettyCashFunds.mineSpends.invalidate();
+      utils.platform.finance.pettyCashFunds.mineAllocations.invalidate();
       setSpendForm({ ...blankSpend });
       toast.success(t("pettyCash.spendLogged"));
     },
     onError: (error) => toast.error(error.message),
   });
+
+  const transactions = buildPettyCashTransactions(spends as any[], allocations as any[]);
+  const matching = transactions.filter((row) => matchesPettyCashSearch(row, search));
+  const RECENT_LIMIT = 10;
+  const shown = showAll ? matching : matching.slice(0, RECENT_LIMIT);
+  const reportDates = pettyCashReportDates(transactions, omanToday());
 
   if (isLoading) return <LoadingState label={t("pettyCash.title")}/>;
   if (!mine) return <EmptyState icon={Wallet} title={t("pettyCash.noFundAssigned")} description={t("pettyCash.noFundAssignedHint")}/>;
@@ -123,6 +135,8 @@ function CustodianView() {
       attachment: spendForm.attachmentDataBase64 ? { dataBase64: spendForm.attachmentDataBase64, mimeType: spendForm.attachmentMimeType, fileName: spendForm.attachmentFileName } : undefined,
     });
   };
+  const day = reportDate ? pettyCashDayReport(transactions, mine.balance, reportDate) : null;
+  const kindLabel = (kind: string) => kind === "spend" ? t("pettyCash.kindSpend") : t("pettyCash.kindTopUp");
   const onAttachmentSelected = async (file: File | undefined) => {
     if (!file) return setSpendForm((current) => ({ ...current, attachmentDataBase64: "", attachmentMimeType: "", attachmentFileName: "" }));
     if (file.size > 5 * 1024 * 1024) return toast.error(t("finance.attachmentTooLarge"));
@@ -150,20 +164,45 @@ function CustodianView() {
         <div className="mt-5 flex flex-wrap gap-2 border-t border-divider pt-5"><PrimaryButton onClick={submitSpend} pending={logSpend.isPending}>{t("pettyCash.logSpendingButton")}<Plus size={15} className="ml-2"/></PrimaryButton></div>
       </Surface>
       <Surface>
-        <div className="mb-5 flex items-start justify-between gap-3"><h2 className="font-serif text-2xl tracking-[-.04em]">{t("pettyCash.spendHistory")}</h2><div className="flex items-center gap-2"><SecondaryButton onClick={() => requestAnimationFrame(() => requestAnimationFrame(printReport))}><FileText size={14} className="mr-2"/>{t("pettyCash.pdfReport")}</SecondaryButton><StatusPill>{spends.length}</StatusPill></div></div>
-        {spendsLoading ? <LoadingState/> : spends.length ? <TableFrame><TableHeader><div className="grid grid-cols-[.7fr_1.3fr_.6fr_auto] gap-3"><span>{t("pettyCash.spendDate")}</span><span>{t("common.description")}</span><span className="text-right">{t("pettyCash.spendAmount")}</span><span/></div></TableHeader>{(spends as any[]).map((entry: any) => <TableRow key={entry.id} className="grid-cols-[.7fr_1.3fr_.6fr_auto]"><span className="text-xs text-muted">{dateLabel(entry.businessDate)}</span><span className="min-w-0"><span className="block truncate text-sm">{entry.description}</span>{entry.categoryName && <span className="mt-0.5 block truncate text-xs text-muted">{entry.categoryName}</span>}{entry.attachmentPath && <a href={entry.attachmentPath} target="_blank" rel="noreferrer" className="mt-1 block text-xs font-medium text-accent hover:underline">{t("finance.viewAttachment")}</a>}</span><b className="text-right text-sm text-danger">{money(entry.amount)}</b><button aria-label="Edit spend" onClick={() => setEditingSpend(entry)} className="rounded-full p-2 text-muted hover:bg-fill hover:text-ink"><Edit3 size={14}/></button></TableRow>)}</TableFrame> : <EmptyState icon={Receipt} title={t("pettyCash.noSpendsYet")} description=""/>}
+        {/* PRD Round 20, item B5: recent transactions, the way the ticket
+            desk lists its recent purchases — spends and top-ups together,
+            newest first, with a search box (B6). Replaces the separate
+            spending and top-up lists. */}
+        <div className="mb-4 flex items-start justify-between gap-3"><div><h2 className="font-serif text-2xl tracking-[-.04em]">{t("pettyCash.recentTransactions")}</h2><p className="mt-1.5 text-xs leading-5 text-muted">{t("pettyCash.recentTransactionsHint")}</p></div><StatusPill>{transactions.length}</StatusPill></div>
+        {/* PRD Round 20, item B4: the PDF report can be printed for one
+            date — any earlier date that has transactions — or for all. */}
+        <div className="mb-4 flex flex-wrap items-end gap-2 rounded-xl bg-well p-3">
+          <div className="min-w-[180px] flex-1"><Field label={t("pettyCash.reportDate")}><SelectField value={reportDate} onChange={(event) => setReportDate(event.target.value)}><option value="">{t("pettyCash.reportAllDates")}</option>{reportDates.map((date) => <option key={date} value={date}>{dateLabel(date)}</option>)}</SelectField></Field></div>
+          <SecondaryButton onClick={() => requestAnimationFrame(() => requestAnimationFrame(printReport))}><FileText size={14} className="mr-2"/>{t("pettyCash.pdfReport")}</SecondaryButton>
+        </div>
+        <div className="mb-4"><SearchField value={search} onChange={(value) => { setSearch(value); setShowAll(false); }} placeholder={t("pettyCash.searchPlaceholder")}/></div>
+        {spendsLoading || allocationsLoading ? <LoadingState/> : shown.length ? <>
+          <TableFrame><TableHeader><div className="grid grid-cols-[.7fr_1.4fr_.7fr_auto] gap-3"><span>{t("pettyCash.spendDate")}</span><span>{t("common.description")}</span><span className="text-right">{t("pettyCash.spendAmount")}</span><span className="w-8"/></div></TableHeader>{shown.map((row) => <TableRow key={row.key} className="grid-cols-[.7fr_1.4fr_.7fr_auto]">
+            <span className="text-xs text-muted">{dateLabel(row.date)}</span>
+            <span className="min-w-0">
+              <span className="block truncate text-sm">{row.description || (row.kind === "topup" ? t("pettyCash.kindTopUp") : "—")}</span>
+              <span className="mt-0.5 block truncate text-xs text-muted"><span className={row.kind === "spend" ? "text-danger" : "text-success"}>{kindLabel(row.kind)}</span>{row.categoryName ? ` · ${row.categoryName}` : ""}{row.kind === "topup" && row.payee ? ` · ${t("pettyCash.fromSender", { name: row.payee })}` : ""}{row.receiptNumber ? ` · ${t("pettyCash.receiptNo")} ${row.receiptNumber}` : ""}</span>
+              {row.kind === "spend" && row.raw.attachmentPath && <a href={row.raw.attachmentPath} target="_blank" rel="noreferrer" className="mt-1 block text-xs font-medium text-accent hover:underline">{t("finance.viewAttachment")}</a>}
+            </span>
+            <b className={`text-right text-sm ${row.signedAmount < 0 ? "text-danger" : "text-success"}`}>{row.kind === "spend" ? money(-row.signedAmount) : signedAllocation(row.signedAmount)}</b>
+            {row.kind === "spend" ? <button aria-label="Edit spend" onClick={() => setEditingSpend(row.raw)} className="rounded-full p-2 text-muted hover:bg-fill hover:text-ink"><Edit3 size={14}/></button> : <span className="w-8"/>}
+          </TableRow>)}</TableFrame>
+          {matching.length > RECENT_LIMIT && <div className="mt-3 flex justify-center"><SecondaryButton onClick={() => setShowAll((current) => !current)}>{showAll ? t("pettyCash.showFewer") : t("pettyCash.showAll", { count: matching.length })}</SecondaryButton></div>}
+        </> : <EmptyState icon={Receipt} title={search.trim() ? t("pettyCash.noSearchResults") : t("pettyCash.noSpendsYet")} description=""/>}
       </Surface>
     </div>
-    <Surface className="mt-6">
-      <div className="mb-5 flex items-start justify-between gap-3"><div><h2 className="font-serif text-2xl tracking-[-.04em]">{t("pettyCash.allocationHistory")}</h2><p className="mt-1.5 text-xs leading-5 text-muted">{t("pettyCash.allocationHistoryCustodianHint")}</p></div><StatusPill>{allocations.length}</StatusPill></div>
-      {allocationsLoading ? <LoadingState/> : allocations.length ? <TableFrame><TableHeader><div className="grid grid-cols-[1fr_.7fr_.6fr] gap-3"><span>{t("pettyCash.allocationSentAt")}</span><span>{t("pettyCash.allocationSentBy")}</span><span className="text-right">{t("pettyCash.spendAmount")}</span></div></TableHeader>{(allocations as any[]).map((row: any) => <TableRow key={row.allocation.id} className="grid-cols-[1fr_.7fr_.6fr]"><span className="min-w-0"><span className="block truncate text-xs text-muted">{dateTimeLabel(row.allocation.createdAt)}</span>{row.allocation.note && <span className="mt-0.5 block truncate text-xs text-subtle">{row.allocation.note}</span>}</span><span className="truncate text-xs">{row.sender?.name || row.sender?.username || "—"}</span><b className={`text-right text-sm ${Number(row.allocation.amount) < 0 ? "text-danger" : "text-success"}`}>{signedAllocation(row.allocation.amount)}</b></TableRow>)}</TableFrame> : <EmptyState icon={Wallet} title={t("pettyCash.noAllocationsYet")} description=""/>}
-    </Surface>
     {editingSpend && <EditSpendDialog spend={editingSpend} onClose={() => setEditingSpend(null)}/>}
     <ReportDocument title={t("pettyCash.reportTitle")} generatedLabel={t("cc.reportGenerated")} generatedByLabel={t("cc.reportGeneratedBy")} generatedBy={user?.name || "—"}>
       <p className="report-sub">{t("pettyCash.custodianName")}: {user?.name || "—"}</p>
+      {day ? <>
+        <p className="report-sub">{t("pettyCash.reportDate")}: {dateLabel(day.date)}</p>
+        <ReportSection title={t("pettyCash.title")}><ReportStatGrid><ReportStat label={t("pettyCash.openingBalance")} value={money(day.openingBalance)}/><ReportStat label={t("pettyCash.toppedUpOnDay")} value={money(day.toppedUp)}/><ReportStat label={t("pettyCash.spentOnDay")} value={money(day.spent)}/><ReportStat label={t("pettyCash.closingBalance")} value={money(day.closingBalance)}/></ReportStatGrid></ReportSection>
+        <ReportSection title={t("pettyCash.dayTransactions")}>{day.rows.length ? <ReportTable headers={[{ label: t("pettyCash.transactionType") }, { label: t("common.category") }, { label: t("common.description") }, { label: t("pettyCash.spendAmount"), num: true }]} rows={day.rows.map((row) => [kindLabel(row.kind), row.categoryName || (row.kind === "topup" && row.payee ? t("pettyCash.fromSender", { name: row.payee }) : "—"), row.description || "—", row.kind === "spend" ? `−${money(-row.signedAmount)}` : signedAllocation(row.signedAmount)])}/> : <p className="report-sub">{t("pettyCash.noTransactionsOnDay")}</p>}</ReportSection>
+      </> : <>
       <ReportSection title={t("pettyCash.title")}><ReportStatGrid><ReportStat label={t("pettyCash.fixedAmountLabel")} value={money(mine.fund.fixedAmount)}/><ReportStat label={t("pettyCash.totalSpent")} value={money(Number(mine.fund.fixedAmount) - mine.balance)}/><ReportStat label={t("pettyCash.remainingBalance")} value={money(mine.balance)}/></ReportStatGrid></ReportSection>
       <ReportSection title={t("pettyCash.spendHistory")}>{(spends as any[]).length ? <ReportTable headers={[{ label: t("pettyCash.spendDate") }, { label: t("common.category") }, { label: t("common.description") }, { label: t("pettyCash.spendAmount"), num: true }]} rows={[...(spends as any[]).map((entry: any) => [dateLabel(entry.businessDate), entry.categoryName || "—", entry.description, money(entry.amount)]), ["", "", t("reports.totalRow"), money((spends as any[]).reduce((sum, entry) => sum + Number(entry.amount || 0), 0))]]}/> : <p className="report-sub">{t("pettyCash.noSpendsYet")}</p>}</ReportSection>
       <ReportSection title={t("pettyCash.allocationHistory")}>{(allocations as any[]).length ? <ReportTable headers={[{ label: t("pettyCash.allocationSentAt") }, { label: t("pettyCash.allocationSentBy") }, { label: t("pettyCash.allocationNote") }, { label: t("pettyCash.spendAmount"), num: true }]} rows={(allocations as any[]).map((row: any) => [dateTimeLabel(row.allocation.createdAt), row.sender?.name || row.sender?.username || "—", row.allocation.note || "", signedAllocation(row.allocation.amount)])}/> : <p className="report-sub">{t("pettyCash.noAllocationsYet")}</p>}</ReportSection>
+      </>}
       <div className="report-footer">{t("cc.reportFooter")}</div>
     </ReportDocument>
   </>;
@@ -174,8 +213,14 @@ function ManagerView() {
   const { user } = useAuth();
   // PRD Round 16, item 12: Admin Operations manages custodians too.
   const isSuperAdmin = user?.role === "super_admin" || user?.role === "admin";
+  // PRD Round 20, item B7: the Accountant (role "staff") gets the same
+  // "Send a top-up" pop-up as the admin. Editing or deleting a spend stays
+  // with the manager and admin roles, as before.
+  const canTopUp = isSuperAdmin || user?.role === "staff";
+  const canChangeSpends = isSuperAdmin || user?.role === "manager";
   const utils = trpc.useUtils();
   const [editingSpend, setEditingSpend] = useState<any>(null);
+  const [historySearch, setHistorySearch] = useState("");
   const [adjustingFund, setAdjustingFund] = useState<any>(null);
   const [adjustForm, setAdjustForm] = useState({ mode: "zero" as "zero" | "add" | "deduct", amount: "", note: "" });
   const [custodianForm, setCustodianForm] = useState({ ...blankCustodian });
@@ -187,6 +232,13 @@ function ManagerView() {
   const { data: funds = [], isLoading } = trpc.platform.finance.pettyCashFunds.list.useQuery();
   const { data: expandedSpends = [], isLoading: expandedSpendsLoading } = trpc.platform.finance.pettyCashFunds.spendsFor.useQuery({ fundId: expandedFundId ?? 0 }, { enabled: expandedFundId !== null });
   const { data: expandedAllocations = [], isLoading: expandedAllocationsLoading } = trpc.platform.finance.pettyCashFunds.allocationsFor.useQuery({ fundId: expandedFundId ?? 0 }, { enabled: expandedFundId !== null });
+
+  // PRD Round 20, item B6: one search box filters the open custodian's
+  // spends and top-ups by text, category, payee, amount or receipt number.
+  const expandedMatches = new Set(buildPettyCashTransactions(expandedSpends as any[], expandedAllocations as any[]).filter((row) => matchesPettyCashSearch(row, historySearch)).map((row) => row.key));
+  const shownSpends = (expandedSpends as any[]).filter((entry) => expandedMatches.has(`spend-${entry.id}`));
+  const shownAllocations = (expandedAllocations as any[]).filter((row) => expandedMatches.has(`topup-${row.allocation.id}`));
+  const toggleExpanded = (fundId: number) => { setHistorySearch(""); setExpandedFundId(expandedFundId === fundId ? null : fundId); };
 
   const refresh = () => utils.platform.finance.pettyCashFunds.invalidate();
   const createCustodian = trpc.platform.finance.pettyCashFunds.createCustodian.useMutation({
@@ -256,20 +308,21 @@ function ManagerView() {
           <span className="text-xs text-danger">−{money(row.totalSpent)}</span>
           <b className={row.balance >= 0 ? "text-sm text-ink" : "text-sm text-danger"}>{money(row.balance)}</b>
           <div className="flex justify-end gap-1">
-            {isSuperAdmin && <button aria-label="Send top-up" onClick={() => openAllocate(row.fund)} className="rounded-full p-2 text-muted hover:bg-fill hover:text-ink"><Send size={14}/></button>}
+            {canTopUp && <button aria-label="Send top-up" onClick={() => openAllocate(row.fund)} className="rounded-full p-2 text-muted hover:bg-fill hover:text-ink"><Send size={14}/></button>}
             {isSuperAdmin && <button aria-label="Adjust balance" title={t("pettyCash.adjustBalance")} onClick={() => openAdjust(row)} className="rounded-full p-2 text-muted hover:bg-fill hover:text-ink"><Scale size={14}/></button>}
             {isSuperAdmin && row.custodian && <button aria-label="Edit custodian" onClick={() => openEditCustodian(row)} className="rounded-full p-2 text-muted hover:bg-fill hover:text-ink"><Edit3 size={14}/></button>}
-            <button aria-label="Toggle spending" onClick={() => setExpandedFundId(expanded ? null : row.fund.id)} className="rounded-full p-2 text-muted hover:bg-fill hover:text-ink">{expanded ? <ChevronUp size={14}/> : <ChevronDown size={14}/>}</button>
+            <button aria-label="Toggle spending" onClick={() => toggleExpanded(row.fund.id)} className="rounded-full p-2 text-muted hover:bg-fill hover:text-ink">{expanded ? <ChevronUp size={14}/> : <ChevronDown size={14}/>}</button>
           </div>
         </div>
         {expanded && <div className="mt-3 grid gap-3 rounded-xl bg-well p-3">
+          <SearchField value={historySearch} onChange={setHistorySearch} placeholder={t("pettyCash.searchPlaceholder")}/>
           <div>
             <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-[.14em] text-subtle">{t("pettyCash.spendHistory")}</div>
-            {expandedSpendsLoading ? <LoadingState/> : (expandedSpends as any[]).length ? <div className="divide-y divide-divider">{(expandedSpends as any[]).map((entry) => <div key={entry.id} className="flex items-center justify-between gap-3 py-2 text-xs"><span className="text-muted">{dateLabel(entry.businessDate)}</span><span className="min-w-0 flex-1 truncate px-3"><span className="block truncate">{entry.description}</span>{entry.categoryName && <span className="block truncate text-[11px] text-subtle">{entry.categoryName}</span>}{entry.attachmentPath && <a href={entry.attachmentPath} target="_blank" rel="noreferrer" className="mt-0.5 block text-[11px] font-medium text-accent hover:underline">{t("finance.viewAttachment")}</a>}</span><b className="text-danger">{money(entry.amount)}</b><button aria-label="Edit spend" onClick={() => setEditingSpend(entry)} className="ml-2 rounded-full p-1.5 text-muted hover:bg-fill hover:text-ink"><Edit3 size={13}/></button><button aria-label="Delete spend" onClick={() => window.confirm(t("pettyCash.confirmDeleteSpend")) && deleteSpend.mutate({ id: entry.id })} className="ml-2 rounded-full p-1.5 text-muted hover:bg-danger-bg hover:text-danger"><Trash2 size={13}/></button></div>)}</div> : <p className="py-2 text-center text-xs text-muted">{t("pettyCash.noSpendsYet")}</p>}
+            {expandedSpendsLoading ? <LoadingState/> : shownSpends.length ? <div className="divide-y divide-divider">{shownSpends.map((entry) => <div key={entry.id} className="flex items-center justify-between gap-3 py-2 text-xs"><span className="text-muted">{dateLabel(entry.businessDate)}</span><span className="min-w-0 flex-1 truncate px-3"><span className="block truncate">{entry.description}</span>{entry.categoryName && <span className="block truncate text-[11px] text-subtle">{entry.categoryName}</span>}{entry.attachmentPath && <a href={entry.attachmentPath} target="_blank" rel="noreferrer" className="mt-0.5 block text-[11px] font-medium text-accent hover:underline">{t("finance.viewAttachment")}</a>}</span><b className="text-danger">{money(entry.amount)}</b>{canChangeSpends && <><button aria-label="Edit spend" onClick={() => setEditingSpend(entry)} className="ml-2 rounded-full p-1.5 text-muted hover:bg-fill hover:text-ink"><Edit3 size={13}/></button><button aria-label="Delete spend" onClick={() => window.confirm(t("pettyCash.confirmDeleteSpend")) && deleteSpend.mutate({ id: entry.id })} className="ml-2 rounded-full p-1.5 text-muted hover:bg-danger-bg hover:text-danger"><Trash2 size={13}/></button></>}</div>)}</div> : <p className="py-2 text-center text-xs text-muted">{historySearch.trim() ? t("pettyCash.noSearchResults") : t("pettyCash.noSpendsYet")}</p>}
           </div>
           <div className="border-t border-divider pt-3">
             <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-[.14em] text-subtle">{t("pettyCash.allocationHistory")}</div>
-            {expandedAllocationsLoading ? <LoadingState/> : (expandedAllocations as any[]).length ? <div className="divide-y divide-divider">{(expandedAllocations as any[]).map((row2: any) => <div key={row2.allocation.id} className="flex items-center justify-between gap-3 py-2 text-xs"><span className="min-w-0 flex-1"><span className="block truncate text-muted">{dateTimeLabel(row2.allocation.createdAt)}</span>{row2.allocation.note && <span className="mt-0.5 block truncate text-subtle">{row2.allocation.note}</span>}</span><span className="truncate text-muted">{row2.sender?.name || row2.sender?.username || "—"}</span><b className={Number(row2.allocation.amount) < 0 ? "text-danger" : "text-success"}>{signedAllocation(row2.allocation.amount)}</b></div>)}</div> : <p className="py-2 text-center text-xs text-muted">{t("pettyCash.noAllocationsYet")}</p>}
+            {expandedAllocationsLoading ? <LoadingState/> : shownAllocations.length ? <div className="divide-y divide-divider">{shownAllocations.map((row2: any) => <div key={row2.allocation.id} className="flex items-center justify-between gap-3 py-2 text-xs"><span className="min-w-0 flex-1"><span className="block truncate text-muted">{dateTimeLabel(row2.allocation.createdAt)}</span>{row2.allocation.note && <span className="mt-0.5 block truncate text-subtle">{row2.allocation.note}</span>}</span><span className="truncate text-muted">{row2.sender?.name || row2.sender?.username || "—"}</span><b className={Number(row2.allocation.amount) < 0 ? "text-danger" : "text-success"}>{signedAllocation(row2.allocation.amount)}</b></div>)}</div> : <p className="py-2 text-center text-xs text-muted">{historySearch.trim() ? t("pettyCash.noSearchResults") : t("pettyCash.noAllocationsYet")}</p>}
           </div>
         </div>}
       </div>; })}</div> : <EmptyState icon={Wallet} title={t("pettyCash.noCustodiansYet")} description={t("pettyCash.noCustodiansHint")}/>}

@@ -1,6 +1,6 @@
 import { desc, eq, inArray } from "drizzle-orm";
 import { facilityBookings, facilityDeposits, financeEntries, users } from "../drizzle/schema";
-import { getDb } from "./db";
+import { getDb, userDisplayNameSql } from "./db";
 import { writeFinanceAudit } from "./financeControl";
 import { minorToMoney, moneyToMinor } from "./ticketingRules";
 import { refreshEntryVat } from "./vat";
@@ -24,7 +24,7 @@ const dateOnly = (value: unknown) => value instanceof Date ? value.toISOString()
 
 export async function listDeposits(filters: { bookingIds?: number[]; unsettledOnly?: boolean } = {}) {
   const db = await getDb(); if (!db) return [];
-  const base = db.select({ deposit: facilityDeposits, createdByName: users.name }).from(facilityDeposits)
+  const base = db.select({ deposit: facilityDeposits, createdByName: userDisplayNameSql() }).from(facilityDeposits)
     .leftJoin(users, eq(facilityDeposits.createdBy, users.id)).orderBy(desc(facilityDeposits.id));
   const rows = await (filters.bookingIds?.length ? base.where(inArray(facilityDeposits.bookingId, filters.bookingIds)) : base);
   return rows

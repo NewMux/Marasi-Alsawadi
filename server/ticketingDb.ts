@@ -1,12 +1,14 @@
 import { randomBytes } from "node:crypto";
-import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/mysql-core";
 import {
   addonServices, assetAdjustments, assetCategories, assetRecords, attachments, expenseAdjustments, expenseCategories, expenseRecords, facilityBookingAddons, facilityBookings, facilityTypes, guests, partnerEntities, partnerDiscountRules, pettyCashAllocations, pettyCashFunds, pettyCashSpends, revenueAdjustments, revenueCategories, revenueRecords, salesTicketSequences, salesTransactionLines, salesTransactions,
   serviceRateFees, serviceRates, ticketFeeDefinitions, ticketCheckIns, ticketNumberSequences, ticketDiscountTiers, ticketTypes, visitorCategories, ticketPrices,
   ticketPurchases, ticketPurchaseLines, ticketPurchaseFees, financeEntries, users, systemSettings, cashFlowAdjustments, financeSettlements, facilityCategories, accountMovements, facilityDeposits, financeAuditLog,
 } from "../drizzle/schema";
-import { getDb } from "./db";
+import { getDb, userDisplayNameSql } from "./db";
+import { findHourlyOverlap, hourlyRange, minutesToTime } from "./facilityBookingRules";
+import { sharesOfMethod, sharesOfSplit, summariseRevenueByPaymentMethod } from "./revenuePaymentMethods";
 import { calculateOperationalNet, calculatePrdPurchasePricing, decideGateEntry, formatPrdTicketNumber, formatTicketNumber, minorToMoney, moneyToMinor, validateMixedPaymentBreakdown, type PrdDiscountTierInput, type PrdTicketLineInput } from "./ticketingRules";
 
 export type SalesTransactionDraft = {
@@ -106,6 +108,27 @@ export async function listVisitorCategories(includeInactive = false) {
   const db = await getDb(); if (!db) return [];
   const base = db.select().from(visitorCategories).orderBy(visitorCategories.displayOrder, visitorCategories.id);
   return includeInactive ? base : base.where(eq(visitorCategories.isActive, true));
+}
+
+// PRD Round 20, item B11: remove a visitor category. Never used on a ticket
+// -> deleted with its (configuration-only) price rows. Used -> archived: it
+// is deactivated, so the Ticket Desk and the price list no longer offer it
+// and a new ticket can't use it, while the row itself stays so every old
+// ticket line and report still finds its name. Nothing financial changes.
+export async function deleteVisitorCategory(id: number) {
+  const db = await getDb(); if (!db) throw new Error("Database is unavailable");
+  const [category] = await db.select().from(visitorCategories).where(eq(visitorCategories.id, id)).limit(1);
+  if (!category) return null;
+  const used = await db.select({ id: ticketPurchaseLines.id }).from(ticketPurchaseLines).where(eq(ticketPurchaseLines.categoryId, id)).limit(1);
+  if (used.length) {
+    await db.update(visitorCategories).set({ isActive: false, archivedAt: category.archivedAt ?? new Date() }).where(eq(visitorCategories.id, id));
+    return { archived: true, code: category.code };
+  }
+  await db.transaction(async (tx) => {
+    await tx.delete(ticketPrices).where(eq(ticketPrices.categoryId, id));
+    await tx.delete(visitorCategories).where(eq(visitorCategories.id, id));
+  });
+  return { archived: false, code: category.code };
 }
 
 export async function createVisitorCategory(data: typeof visitorCategories.$inferInsert) {
@@ -471,6 +494,16 @@ export async function upsertGuestByPhone(data: { fullName: string; phone: string
 
 // PRD Round 15, Section 5: edit an existing customer's own details from the
 // Customer Directory.
+// PRD Round 20, item A2: only ever FILLS a missing phone number on an
+// existing customer record (an old booking's customer with no phone) —
+// never overwrites one that is already there.
+export async function fillMissingGuestPhone(id: number, phone: string) {
+  const db = await getDb(); if (!db) throw new Error("Database is unavailable");
+  await db.update(guests).set({ phone }).where(and(eq(guests.id, id), or(sql`${guests.phone} IS NULL`, eq(guests.phone, ""))));
+  const rows = await db.select().from(guests).where(eq(guests.id, id)).limit(1);
+  return rows[0];
+}
+
 export async function updateGuest(id: number, data: { fullName: string; phone: string; email?: string; nationality?: string }) {
   const db = await getDb(); if (!db) throw new Error("Database is unavailable");
   await db.update(guests).set({ fullName: data.fullName, phone: data.phone, email: data.email || null, nationality: data.nationality || null }).where(eq(guests.id, id));
@@ -1036,6 +1069,26 @@ export async function findFacilityBookingConflict(facilityTypeId: number, fromDa
   return candidates.find((candidate) => candidate.booking.id !== excludeBookingId && candidate.start <= toDate && fromDate <= candidate.end);
 }
 
+// PRD Round 20, item A1: for an HOURLY facility, a booking whose time
+// overlaps an active (unpaid or paid) booking of the same facility is
+// rejected outright — not just warned about. Same list as the timeline and
+// the date warning above, so all three agree on what is booked.
+export async function findHourlyFacilityOverlap(facilityTypeId: number, bookingDate: string, startTime: string, hours: number, excludeBookingId?: number) {
+  const wanted = hourlyRange(bookingDate, startTime, hours);
+  if (!wanted) return null;
+  const candidates = await listFacilityBookingsForFacility(facilityTypeId);
+  const byId = new Map(candidates.map((row) => [row.booking.id, row]));
+  const overlap = findHourlyOverlap(wanted, candidates.map((row) => ({
+    id: row.booking.id, bookingDate: row.start, startTime: row.booking.startTime ?? null, hours: Number(row.booking.quantity), status: row.booking.status,
+  })), excludeBookingId);
+  if (!overlap) return null;
+  const row = byId.get(overlap.booking.id)!;
+  return {
+    referenceNumber: row.booking.id, customerName: row.customer?.fullName || row.booking.customerName || null,
+    bookingDate: row.start, from: minutesToTime(overlap.range.start), to: minutesToTime(overlap.range.end),
+  };
+}
+
 const cancellers = alias(users, "cancellers");
 
 export async function listFacilityBookings(from?: string, to?: string, query?: string, createdBy?: number) {
@@ -1048,7 +1101,7 @@ export async function listFacilityBookings(from?: string, to?: string, query?: s
     const pattern = `%${query.trim()}%`;
     conditions.push(or(sql`LOWER(${facilityBookings.customerName}) LIKE LOWER(${pattern})`, sql`LOWER(${facilityBookings.facilityTypeName}) LIKE LOWER(${pattern})`, sql`${guests.phone} LIKE ${pattern}`));
   }
-  const base = db.select({ booking: facilityBookings, customer: guests, cancelledByName: cancellers.name }).from(facilityBookings)
+  const base = db.select({ booking: facilityBookings, customer: guests, cancelledByName: userDisplayNameSql(cancellers) }).from(facilityBookings)
     .leftJoin(guests, eq(facilityBookings.customerId, guests.id))
     .leftJoin(cancellers, eq(facilityBookings.cancelledBy, cancellers.id))
     .orderBy(desc(facilityBookings.bookingDate), desc(facilityBookings.id));
@@ -1072,7 +1125,7 @@ export async function getFacilityBooking(id: number) {
 // already called for other purposes (edit/cancel/add-addon validation).
 export async function getUserDisplayName(id: number) {
   const db = await getDb(); if (!db) return undefined;
-  const rows = await db.select({ name: users.name }).from(users).where(eq(users.id, id)).limit(1);
+  const rows = await db.select({ name: userDisplayNameSql() }).from(users).where(eq(users.id, id)).limit(1);
   return rows[0]?.name || undefined;
 }
 
@@ -1084,6 +1137,8 @@ export async function getUserDisplayName(id: number) {
 export async function updateFacilityBookingDetails(id: number, data: {
   bookingDate: string; quantity: string; facilityAmount: string; vatAmount: string; feeAmount: string; totalAmount: string; customerName?: string | null;
   startTime?: string | null; notes?: string | null; partnerEntityId?: number | null; partnerEntityName?: string | null; discountPercentage?: string | null;
+  // PRD Round 20, item A2: an old booking with no customer gets one linked when a phone number is added on edit.
+  customerId?: number;
 }) {
   const db = await getDb(); if (!db) throw new Error("Database is unavailable");
   return db.transaction(async (tx) => {
@@ -1100,6 +1155,7 @@ export async function updateFacilityBookingDetails(id: number, data: {
     await tx.update(facilityBookings).set({
       bookingDate: data.bookingDate as any, quantity: data.quantity, facilityAmount: data.facilityAmount, vatAmount: data.vatAmount, feeAmount: data.feeAmount, totalAmount: data.totalAmount,
       ...(data.customerName !== undefined ? { customerName: data.customerName } : {}),
+      ...(data.customerId !== undefined ? { customerId: data.customerId } : {}),
       ...(data.startTime !== undefined ? { startTime: data.startTime } : {}),
       ...(data.notes !== undefined ? { notes: data.notes } : {}),
       ...(data.partnerEntityId !== undefined ? { partnerEntityId: data.partnerEntityId, partnerEntityName: data.partnerEntityName ?? null, discountPercentage: data.discountPercentage ?? null } : {}),
@@ -1692,7 +1748,7 @@ export async function createPettyCashAllocation(data: { fundId: number; amount: 
 
 export async function listPettyCashAllocations(fundId: number) {
   const db = await getDb(); if (!db) return [];
-  return db.select({ allocation: pettyCashAllocations, sender: users }).from(pettyCashAllocations)
+  return db.select({ allocation: pettyCashAllocations, sender: { id: users.id, name: userDisplayNameSql(), username: users.username } }).from(pettyCashAllocations)
     .leftJoin(users, eq(pettyCashAllocations.createdBy, users.id))
     .where(eq(pettyCashAllocations.fundId, fundId))
     .orderBy(desc(pettyCashAllocations.createdAt));
@@ -1703,10 +1759,12 @@ export async function listPettyCashAllocations(fundId: number) {
 // here rather than duplicated onto petty_cash_spends.
 export async function listPettyCashSpends(fundId: number) {
   const db = await getDb(); if (!db) return [];
-  const rows = await db.select({ spend: pettyCashSpends, categoryId: expenseRecords.categoryId, categoryName: expenseRecords.categoryName }).from(pettyCashSpends)
+  // PRD Round 20, item B6: the payee and receipt number on the linked
+  // expense record come along too, so a petty cash search can find them.
+  const rows = await db.select({ spend: pettyCashSpends, categoryId: expenseRecords.categoryId, categoryName: expenseRecords.categoryName, payee: expenseRecords.payee, receiptNumber: expenseRecords.receiptNumber }).from(pettyCashSpends)
     .leftJoin(expenseRecords, eq(pettyCashSpends.expenseRecordId, expenseRecords.id))
     .where(eq(pettyCashSpends.fundId, fundId)).orderBy(desc(pettyCashSpends.businessDate), desc(pettyCashSpends.id));
-  return rows.map((row) => ({ ...row.spend, categoryId: row.categoryId, categoryName: row.categoryName }));
+  return rows.map((row) => ({ ...row.spend, categoryId: row.categoryId, categoryName: row.categoryName, payee: row.payee, receiptNumber: row.receiptNumber }));
 }
 
 export async function setPettyCashFundActive(fundId: number, isActive: boolean) {
@@ -1780,6 +1838,10 @@ export async function listPettyCashFundsWithBalances() {
     custodian: { id: users.id, name: users.name, username: users.username, role: users.role, isActive: users.isActive },
   }).from(pettyCashFunds)
     .leftJoin(users, eq(pettyCashFunds.custodianUserId, users.id))
+    // PRD Round 20, item A5: a deleted custodian (fund closed on delete,
+    // account deleted or gone) no longer appears as a blank row. Their
+    // spends keep their expense records, which carry the name.
+    .where(and(eq(pettyCashFunds.isActive, true), isNotNull(users.id), isNull(users.deletedAt)))
     .orderBy(desc(pettyCashFunds.createdAt));
   const spendTotals = await db.select({ fundId: pettyCashSpends.fundId, total: sql<number>`COALESCE(SUM(${pettyCashSpends.amount}),0)` })
     .from(pettyCashSpends).groupBy(pettyCashSpends.fundId);
@@ -2179,7 +2241,7 @@ export async function recordSettlement(type: "expense" | "revenue" | "asset", id
 
 export async function listSettlementsFor(type: "expense" | "revenue" | "asset", id: number) {
   const db = await getDb(); if (!db) return [];
-  return db.select({ id: financeSettlements.id, amount: financeSettlements.amount, paymentAccount: financeSettlements.paymentAccount, settlementDate: sql<string>`DATE_FORMAT(${financeSettlements.settlementDate}, '%Y-%m-%d')`, createdBy: financeSettlements.createdBy, createdByName: users.name, createdAt: financeSettlements.createdAt })
+  return db.select({ id: financeSettlements.id, amount: financeSettlements.amount, paymentAccount: financeSettlements.paymentAccount, settlementDate: sql<string>`DATE_FORMAT(${financeSettlements.settlementDate}, '%Y-%m-%d')`, createdBy: financeSettlements.createdBy, createdByName: userDisplayNameSql(), createdAt: financeSettlements.createdAt })
     .from(financeSettlements).leftJoin(users, eq(users.id, financeSettlements.createdBy))
     .where(and(eq(financeSettlements.recordType, type), eq(financeSettlements.recordId, id)))
     .orderBy(desc(financeSettlements.settlementDate), desc(financeSettlements.id));
@@ -2208,7 +2270,7 @@ export async function getSettledTotal(type: "expense" | "revenue" | "asset", id:
 // paid = amount and this matches the Financial Status totals exactly.
 export async function listCashFlowAdjustments() {
   const db = await getDb(); if (!db) return [];
-  return db.select({ adjustment: cashFlowAdjustments, createdByName: users.name }).from(cashFlowAdjustments)
+  return db.select({ adjustment: cashFlowAdjustments, createdByName: userDisplayNameSql() }).from(cashFlowAdjustments)
     .leftJoin(users, eq(cashFlowAdjustments.createdBy, users.id))
     .orderBy(desc(cashFlowAdjustments.businessDate), desc(cashFlowAdjustments.id));
 }
@@ -2416,6 +2478,40 @@ export async function getCashFlowStatus(from: string, to: string) {
     receivable: receivablePayable.receivable, payable: receivablePayable.payable, depositsHeld,
     movements: period,
   };
+}
+
+// PRD Round 20, item B8: the period's revenue (the same ledger entries the
+// Revenue Report lists) classified by Cash / Card / Bank, with the same
+// method rules as the Cash Flow report above. See revenuePaymentMethods.ts.
+export async function getRevenueByPaymentMethod(from: string, to: string) {
+  const db = await getDb();
+  if (!db) return summariseRevenueByPaymentMethod([]);
+  const entries = await db.select({ id: financeEntries.id, amount: financeEntries.amount, vatAmount: financeEntries.vatAmount, referenceType: financeEntries.referenceType, referenceId: financeEntries.referenceId, recordMethod: revenueRecords.paymentMethod, recordAccount: revenueRecords.paymentAccount, recordId: revenueRecords.id })
+    .from(financeEntries).leftJoin(revenueRecords, eq(revenueRecords.financeEntryId, financeEntries.id))
+    .where(and(eq(financeEntries.type, "revenue"), sql`${financeEntries.date} >= ${from}`, sql`${financeEntries.date} <= ${to}`));
+  const isBooking = (type: unknown) => type === "facility_booking" || type === "facility_booking_addon";
+  const idsOf = (match: (type: unknown) => boolean) => Array.from(new Set(entries.filter((row) => match(row.referenceType) && row.referenceId).map((row) => row.referenceId!)));
+  const purchaseIds = idsOf((type) => type === "prd_ticket_purchase");
+  const bookingIds = idsOf(isBooking);
+  const depositIds = idsOf((type) => type === "deposit_deduction");
+  const splitColumns = (table: typeof ticketPurchases | typeof facilityBookings) => ({ id: table.id, paymentMethod: table.paymentMethod, totalAmount: table.totalAmount, cashAmount: table.cashAmount, cardAmount: table.cardAmount, bankAmount: table.bankAmount });
+  const [purchases, bookings, deposits] = await Promise.all([
+    purchaseIds.length ? db.select(splitColumns(ticketPurchases)).from(ticketPurchases).where(inArray(ticketPurchases.id, purchaseIds)) : Promise.resolve([]),
+    bookingIds.length ? db.select(splitColumns(facilityBookings)).from(facilityBookings).where(inArray(facilityBookings.id, bookingIds)) : Promise.resolve([]),
+    depositIds.length ? db.select({ id: facilityDeposits.id, paymentMethod: facilityDeposits.paymentMethod }).from(facilityDeposits).where(inArray(facilityDeposits.id, depositIds)) : Promise.resolve([]),
+  ]);
+  const purchaseById = new Map(purchases.map((row) => [row.id, row]));
+  const bookingById = new Map(bookings.map((row) => [row.id, row]));
+  const depositById = new Map(deposits.map((row) => [row.id, row]));
+  return summariseRevenueByPaymentMethod(entries.map((row) => {
+    const source = row.referenceType === "prd_ticket_purchase" ? purchaseById.get(row.referenceId!)
+      : isBooking(row.referenceType) ? bookingById.get(row.referenceId!) : undefined;
+    if (source) return { gross: row.amount, vat: row.vatAmount ?? 0, shares: sharesOfSplit(source) };
+    const deposit = row.referenceType === "deposit_deduction" ? depositById.get(row.referenceId!) : undefined;
+    if (deposit) return { gross: row.amount, vat: row.vatAmount ?? 0, shares: sharesOfMethod(deposit.paymentMethod) };
+    if (row.recordId) return { gross: row.amount, vat: row.vatAmount ?? 0, shares: sharesOfMethod(row.recordMethod, row.recordAccount) };
+    return { gross: row.amount, vat: row.vatAmount ?? 0, shares: sharesOfMethod(null), assumedCash: true };
+  }));
 }
 
 // PRD Round 18, item 7.1: security deposits held for visitors at the end of

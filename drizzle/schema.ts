@@ -17,6 +17,9 @@ export const users = mysqlTable("users", {
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
   lastSignedIn: timestamp("lastSignedIn").defaultNow().notNull(),
+  // PRD Round 20, item A5: a deleted account is kept (disabled, no password)
+  // so the history it created still shows its name, marked "(deleted)".
+  deletedAt: timestamp("deletedAt"),
 });
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;
@@ -180,6 +183,9 @@ export const visitorCategories = mysqlTable("visitor_categories", {
   maxPerBooking: int("maxPerBooking"),
   countsTowardGroupDiscount: boolean("countsTowardGroupDiscount").default(true).notNull(),
   isActive: boolean("isActive").default(true).notNull(),
+  // PRD Round 20, item B11: set when an Admin removes a category that is
+  // already on issued tickets (it is archived, never deleted). NULL = live.
+  archivedAt: timestamp("archivedAt"),
   createdBy: int("createdBy").notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),

@@ -1,9 +1,10 @@
 import { useAuth } from "@/_core/hooks/useAuth";
 import { trpc } from "@/lib/trpc";
 import { Printer } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { DateField, Field, formatDateDmy, PrimaryButton, SecondaryButton } from "@/components/MarasiUI";
+import { DateField, Field, formatDateDmy, PrimaryButton, SecondaryButton, SelectField } from "@/components/MarasiUI";
+import { toast } from "sonner";
 import { printReport, ReportDocument, ReportSection, ReportStat, ReportStatGrid, ReportTable } from "@/components/PrintableReport";
 import { useT } from "@/lib/i18n";
 import { omanToday } from "@/lib/omanDate";
@@ -39,14 +40,36 @@ function ticketRange(numbers: string[]) {
 // created, which the server already restricts to their own records for the
 // cashier role (purchaseList / facilityBookings.list), plus a basic finance
 // summary of what they collected by payment method.
-export function CashierOwnReport() {
+//
+// PRD Round 20, item B9: with forAdmin, the admin chooses a cashier (any
+// user who can record sales) and a date, and prints the same report for
+// that cashier — the server narrows the lists to that user's records.
+const SALES_ROLES = ["cashier", "staff", "manager", "admin", "super_admin"];
+export function CashierOwnReport({ forAdmin = false, onPrintingChange }: { forAdmin?: boolean; onPrintingChange?: (printing: boolean) => void } = {}) {
   const t = useT();
   const { user } = useAuth();
   const [open, setOpen] = useState(false);
+  // The admin's copy sits on a page that has its own printable report, so
+  // it is only put on the page while it is the one being printed.
+  const [printing, setPrinting] = useState(false);
+  useEffect(() => {
+    if (!printing) return;
+    const done = () => { setPrinting(false); onPrintingChange?.(false); };
+    window.addEventListener("afterprint", done);
+    return () => window.removeEventListener("afterprint", done);
+  }, [printing, onPrintingChange]);
   const [from, setFrom] = useState(today);
   const [to, setTo] = useState(today);
-  const { data: purchaseRows = [] } = trpc.platform.tickets.purchaseList.useQuery({ from, to });
-  const { data: bookingRows = [] } = trpc.platform.facilityBookings.list.useQuery({ from, to });
+  const [cashierId, setCashierId] = useState("");
+  const { data: users = [] } = trpc.platform.admin.listUsers.useQuery(undefined, { enabled: forAdmin && open });
+  const cashiers = (users as any[]).filter((entry) => SALES_ROLES.includes(String(entry.role)))
+    .sort((a, b) => Number(b.role === "cashier") - Number(a.role === "cashier") || String(a.name || a.username).localeCompare(String(b.name || b.username)));
+  const selectedCashier = cashiers.find((entry) => String(entry.id) === cashierId);
+  const reportFor = forAdmin ? (selectedCashier ? selectedCashier.name || selectedCashier.username : "—") : (user?.name || "—");
+  const scope = forAdmin ? { issuedBy: Number(cashierId) || undefined } : {};
+  const enabled = !forAdmin || Boolean(cashierId);
+  const { data: purchaseRows = [] } = trpc.platform.tickets.purchaseList.useQuery({ from, to, ...scope }, { enabled });
+  const { data: bookingRows = [] } = trpc.platform.facilityBookings.list.useQuery({ from, to, ...(forAdmin ? { createdBy: Number(cashierId) || undefined } : {}) }, { enabled });
 
   const purchases = useMemo(() => {
     const map = new Map<number, any>();
@@ -82,20 +105,26 @@ export function CashierOwnReport() {
   ].sort((a, b) => a.date.localeCompare(b.date));
 
   return <>
-    <SecondaryButton onClick={() => setOpen(true)}><Printer size={14} className="mr-2"/>{t("cashierReport.button")}</SecondaryButton>
+    <SecondaryButton onClick={() => setOpen(true)}><Printer size={14} className="mr-2"/>{forAdmin ? t("cashierReport.adminButton") : t("cashierReport.button")}</SecondaryButton>
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent>
-        <DialogHeader><DialogTitle>{t("cashierReport.title")}</DialogTitle></DialogHeader>
-        <p className="text-xs text-muted">{t("cashierReport.hint")}</p>
+        <DialogHeader><DialogTitle>{forAdmin ? t("cashierReport.adminTitle") : t("cashierReport.title")}</DialogTitle></DialogHeader>
+        <p className="text-xs text-muted">{forAdmin ? t("cashierReport.adminHint") : t("cashierReport.hint")}</p>
+        {forAdmin && <Field label={t("cashierReport.cashierLabel")}><SelectField value={cashierId} onChange={(event) => setCashierId(event.target.value)}><option value="">{t("cashierReport.chooseCashier")}</option>{cashiers.map((entry) => <option key={entry.id} value={entry.id}>{entry.name || entry.username}{entry.username ? ` (${entry.username})` : ""}</option>)}</SelectField></Field>}
         <div className="mt-1 grid grid-cols-2 gap-3">
           <Field label={t("common.from")}><DateField value={from} onChange={setFrom}/></Field>
           <Field label={t("common.to")}><DateField value={to} min={from} onChange={setTo}/></Field>
         </div>
-        <DialogFooter><PrimaryButton onClick={() => { setOpen(false); requestAnimationFrame(printReport); }}><Printer size={14} className="mr-2"/>{t("cc.generateReport")}</PrimaryButton></DialogFooter>
+        <DialogFooter><PrimaryButton onClick={() => {
+          if (!forAdmin) { setOpen(false); requestAnimationFrame(printReport); return; }
+          if (!cashierId) { toast.error(t("cashierReport.chooseCashier")); return; }
+          setOpen(false); setPrinting(true); onPrintingChange?.(true);
+          requestAnimationFrame(() => requestAnimationFrame(printReport));
+        }}><Printer size={14} className="mr-2"/>{t("cc.generateReport")}</PrimaryButton></DialogFooter>
       </DialogContent>
     </Dialog>
-    <ReportDocument title={t("cashierReport.title")} generatedLabel={t("cc.reportGenerated")} generatedByLabel={t("cc.reportGeneratedBy")} generatedBy={user?.name || "—"}>
-      <p className="report-sub">{t("cashierReport.cashierLabel")}: {user?.name || "—"}</p>
+    {(!forAdmin || printing) && <ReportDocument title={forAdmin ? t("cashierReport.adminTitle") : t("cashierReport.title")} generatedLabel={t("cc.reportGenerated")} generatedByLabel={t("cc.reportGeneratedBy")} generatedBy={user?.name || "—"}>
+      <p className="report-sub">{t("cashierReport.cashierLabel")}: {reportFor}</p>
       <p className="report-sub">{t("cc.reportPeriodLabel")}: {formatDateDmy(from)} – {formatDateDmy(to)}</p>
       <ReportSection title={t("cashierReport.financeSummary")}>
         <ReportStatGrid>
@@ -115,6 +144,6 @@ export function CashierOwnReport() {
           : <p className="report-sub">{t("cashierReport.noTransactions")}</p>}
       </ReportSection>
       <div className="report-footer">{t("cc.reportFooter")}</div>
-    </ReportDocument>
+    </ReportDocument>}
   </>;
 }

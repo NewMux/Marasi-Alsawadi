@@ -2,7 +2,7 @@ import type { Request, Response } from "express";
 import { desc, eq, inArray, sql } from "drizzle-orm";
 import { dataRestoreRequests, users } from "../drizzle/schema";
 import { authenticateRequest } from "./auth";
-import { getDb, logActivity } from "./db";
+import { getDb, logActivity, userDisplayNameSql } from "./db";
 
 // PRD Round 17, item 5.4: client-facing Backup & Restore.
 //
@@ -67,11 +67,11 @@ export function isRestoreSupportUser(user: { username?: string | null } | null |
 
 export async function listRestoreRequests() {
   const db = await getDb(); if (!db) return [];
-  const rows = await db.select({ request: dataRestoreRequests, requestedByName: users.name }).from(dataRestoreRequests)
+  const rows = await db.select({ request: dataRestoreRequests, requestedByName: userDisplayNameSql() }).from(dataRestoreRequests)
     .leftJoin(users, eq(dataRestoreRequests.requestedBy, users.id))
     .orderBy(desc(dataRestoreRequests.createdAt), desc(dataRestoreRequests.id));
   const handlerIds = Array.from(new Set(rows.map((row) => row.request.handledBy).filter((id): id is number => Boolean(id))));
-  const handlers = handlerIds.length ? await db.select({ id: users.id, name: users.name }).from(users).where(inArray(users.id, handlerIds)) : [];
+  const handlers = handlerIds.length ? await db.select({ id: users.id, name: userDisplayNameSql() }).from(users).where(inArray(users.id, handlerIds)) : [];
   const handlerName = new Map(handlers.map((row) => [row.id, row.name]));
   return rows.map((row) => ({ ...row.request, requestedByName: row.requestedByName, handledByName: row.request.handledBy ? handlerName.get(row.request.handledBy) ?? null : null }));
 }
