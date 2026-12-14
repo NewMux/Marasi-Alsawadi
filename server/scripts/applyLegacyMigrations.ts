@@ -8,7 +8,7 @@ import mysql from "mysql2/promise";
 // never wired into `pnpm db:push`. This script applies all of them, in
 // order, against DATABASE_URL, tracking what's already been applied so it's
 // safe to re-run (e.g. after a failure partway through).
-const MIGRATION_FILES = [
+export const MIGRATION_FILES = [
   "drizzle/0000_chubby_marrow.sql",
   "drizzle/migrations/0001_add_hr_attendance_and_leave.sql",
   "drizzle/migrations/0002_add_settlement_and_petty_cash.sql",
@@ -60,6 +60,9 @@ const MIGRATION_FILES = [
   "drizzle/migrations/0048_data_restore_requests.sql",
   "drizzle/migrations/0049_round18_finance.sql",
   "drizzle/migrations/0050_round18_vat_activation.sql",
+  "drizzle/migrations/0051_round20_user_soft_delete.sql",
+  "drizzle/migrations/0052_round20_visitor_category_archive.sql",
+  "drizzle/migrations/0053_round20_petty_cash_funding.sql",
 ];
 
 // A schema-object-already-exists error (duplicate column/key/table) from a

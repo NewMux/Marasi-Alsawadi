@@ -3,7 +3,7 @@ import {
   accountMovements, addonServices, expenseCategories, financeAuditLog, facilityBookingAddons, facilityBookings, facilityTypes, financeEntries, revenueCategories,
   revenueRecords, systemSettings, ticketPurchaseLines, ticketPurchases, ticketTypes, users,
 } from "../drizzle/schema";
-import { getDb } from "./db";
+import { getDb, userDisplayNameSql } from "./db";
 import { getAccountBalancesAsAt, getVatSettings, writeFinanceAudit } from "./financeControl";
 import { businessToday, getCashFlowStatus, getOperationalFinancialSummary, getReceivablePayableAsAt, listPettyCashFundsWithBalances } from "./ticketingDb";
 import { minorToMoney, moneyToMinor, netOfStoredVat, splitGrossVat } from "./ticketingRules";
@@ -293,7 +293,7 @@ export async function listVatPayments(from?: string, to?: string) {
   const conditions: any[] = [eq(accountMovements.kind, "vat_payment")];
   if (from) conditions.push(sql`${accountMovements.businessDate} >= ${from}`);
   if (to) conditions.push(sql`${accountMovements.businessDate} <= ${to}`);
-  const rows = await db.select({ movement: accountMovements, createdByName: users.name }).from(accountMovements)
+  const rows = await db.select({ movement: accountMovements, createdByName: userDisplayNameSql() }).from(accountMovements)
     .leftJoin(users, eq(accountMovements.createdBy, users.id)).where(and(...conditions)).orderBy(desc(accountMovements.businessDate), desc(accountMovements.id));
   return rows.map((row) => ({ ...row.movement, businessDate: dateOnly(row.movement.businessDate), vatPeriodFrom: row.movement.vatPeriodFrom ? dateOnly(row.movement.vatPeriodFrom) : null, vatPeriodTo: row.movement.vatPeriodTo ? dateOnly(row.movement.vatPeriodTo) : null, createdByName: row.createdByName }));
 }

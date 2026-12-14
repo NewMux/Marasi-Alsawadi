@@ -17,6 +17,9 @@ export const users = mysqlTable("users", {
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
   lastSignedIn: timestamp("lastSignedIn").defaultNow().notNull(),
+  // PRD Round 20, item A5: a deleted account is kept (disabled, no password)
+  // so the history it created still shows its name, marked "(deleted)".
+  deletedAt: timestamp("deletedAt"),
 });
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;
@@ -180,6 +183,9 @@ export const visitorCategories = mysqlTable("visitor_categories", {
   maxPerBooking: int("maxPerBooking"),
   countsTowardGroupDiscount: boolean("countsTowardGroupDiscount").default(true).notNull(),
   isActive: boolean("isActive").default(true).notNull(),
+  // PRD Round 20, item B11: set when an Admin removes a category that is
+  // already on issued tickets (it is archived, never deleted). NULL = live.
+  archivedAt: timestamp("archivedAt"),
   createdBy: int("createdBy").notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
@@ -1081,8 +1087,27 @@ export const pettyCashAllocations = mysqlTable("petty_cash_allocations", {
   note: varchar("note", { length: 256 }),
   createdBy: int("createdBy").notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
+  // PRD Round 20, item C2: the account the top-up was paid from, and the
+  // business date it left that account. NULL on every top-up sent before
+  // the starting balances took effect — those have no account effect.
+  sourceAccount: mysqlEnum("sourceAccount", ["cash", "bank"]),
+  businessDate: date("businessDate"),
 });
 export type PettyCashAllocation = typeof pettyCashAllocations.$inferSelect;
+
+// PRD Round 20, item C2: the counted Cash and Bank balances, set once by the
+// Accountant at a start date of today or later. From that date Cash Flow
+// carries these as the accounts' opening balances, top-ups leave the chosen
+// account, and petty cash spends come out of the custodian's float only.
+export const accountStartingBalances = mysqlTable("account_starting_balances", {
+  id: int("id").autoincrement().primaryKey(),
+  account: mysqlEnum("account", ["cash", "bank"]).notNull().unique(),
+  businessDate: date("businessDate").notNull(),
+  amount: decimal("amount", { precision: 12, scale: 3 }).notNull(),
+  createdBy: int("createdBy").notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+export type AccountStartingBalance = typeof accountStartingBalances.$inferSelect;
 
 // ─── Activity Log ─────────────────────────────────────────────────────────────
 export const activityLog = mysqlTable("activity_log", {

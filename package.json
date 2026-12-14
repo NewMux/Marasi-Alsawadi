@@ -18,7 +18,8 @@
     "db:reset:dangerous": "tsx server/scripts/resetDatabase.ts",
     "auth:bootstrap": "tsx server/scripts/bootstrapSuperAdmin.ts",
     "vat:migrate": "tsx server/scripts/vatMigrate.ts",
-    "verify:data": "tsx server/scripts/verifyData.ts"
+    "verify:data": "tsx server/scripts/verifyData.ts",
+    "totals:snapshot": "tsx server/scripts/snapshotTotals.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",

@@ -12,6 +12,12 @@ export type DepositReceiptData = {
   bookingId: number;
   facilityName: string;
   customerName: string | null;
+  // PRD Round 20, item B2: the customer's phone and a receipt number.
+  // The number is built from the deposit's own id (see depositReceiptNumber),
+  // so it never changes between a print and a reprint and needs no new
+  // database column.
+  customerPhone?: string | null;
+  receiptNumber?: string | null;
   date: string;
   amount: string;
   paymentMethod: "cash" | "card";
@@ -21,6 +27,8 @@ export type DepositReceiptData = {
   deductionAmount?: string | null;
   deductionReason?: string | null;
 };
+
+export const depositReceiptNumber = (depositId: number) => `DEP-${String(depositId).padStart(6, "0")}`;
 
 const omr = (value: unknown) => `${Number(value || 0).toFixed(3)} OMR`;
 const method = (value: unknown) => value === "card" ? "بطاقة / Card" : "نقدًا / Cash";
@@ -43,7 +51,9 @@ export function DepositReceiptTicket({ data }: { data: DepositReceiptData }) {
     <div className="center title-en">{data.kind === "received" ? "SECURITY DEPOSIT RECEIPT" : "DEPOSIT SETTLEMENT RECEIPT"}</div>
     <div className="divider"/>
     <table><tbody>
+      {data.receiptNumber && <tr><td className="label">رقم الإيصال / Receipt No</td><td className="value" dir="ltr">{data.receiptNumber}</td></tr>}
       <tr><td className="label">الاسم / Name</td><td className="value">{data.customerName || "—"}</td></tr>
+      {data.customerPhone && <tr><td className="label">الهاتف / Phone</td><td className="value" dir="ltr">{data.customerPhone}</td></tr>}
       <tr><td className="label">التاريخ / Date</td><td className="value">{dayMonthYear(data.date)}</td></tr>
       <tr><td className="label">المرفق / Facility</td><td className="value">{data.facilityName}</td></tr>
       <tr><td className="label">رقم الحجز / Booking</td><td className="value">#{data.bookingId}</td></tr>
