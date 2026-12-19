@@ -1,4 +1,4 @@
-import { CalendarIcon, Check, ChevronsUpDown, Loader2, Search } from "lucide-react";
+import { CalendarIcon, Check, ChevronsUpDown, Loader2, Search, X } from "lucide-react";
 import { useState } from "react";
 import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, SelectHTMLAttributes } from "react";
 import { Button } from "@/components/ui/button";
@@ -157,7 +157,9 @@ export function MetricCard({ label, value, detail, tone = "blue", icon: Icon }: 
 
 export function EmptyState({ title, description, action, icon: Icon = Search }: { title: string; description: string; action?: ReactNode; icon?: any }) { return <div className="grid min-h-[190px] place-items-center rounded-2xl border border-dashed border-line bg-well p-8 text-center"><div><div className="mx-auto grid h-11 w-11 place-items-center rounded-2xl bg-fill text-subtle"><Icon size={19}/></div><h3 className="mt-3 font-serif text-xl tracking-[-.03em] text-ink">{title}</h3><p className="mx-auto mt-2 max-w-md text-sm leading-5 text-muted">{description}</p>{action && <div className="mt-4">{action}</div>}</div></div>; }
 export function LoadingState({ label = "Loading…" }: { label?: string }) { return <div className="flex min-h-[140px] items-center justify-center gap-2 rounded-2xl bg-well text-sm text-muted"><Loader2 size={17} className="animate-spin text-accent"/>{label}</div>; }
-export function SearchField({ value, onChange, placeholder }: { value: string; onChange: (value: string) => void; placeholder: string }) { return <div className="relative"><Search size={17} aria-hidden="true" className="absolute left-3.5 top-3.5 text-subtle"/><TextField aria-label={placeholder} value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} className="pl-10" /></div>; }
+// PRD Round 21, item 3: `clearLabel` adds a clear (×) button while there is
+// text. Without it the field is exactly as before.
+export function SearchField({ value, onChange, placeholder, clearLabel }: { value: string; onChange: (value: string) => void; placeholder: string; clearLabel?: string }) { return <div className="relative"><Search size={17} aria-hidden="true" className="absolute left-3.5 top-3.5 text-subtle"/><TextField aria-label={placeholder} value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} className={clearLabel ? "pl-10 pr-10" : "pl-10"} />{clearLabel && value && <button type="button" aria-label={clearLabel} title={clearLabel} onClick={() => onChange("")} className="absolute right-2 top-1/2 -translate-y-1/2 rounded-full p-1.5 text-muted hover:bg-fill hover:text-ink"><X size={15}/></button>}</div>; }
 
 export function TableFrame({ children, className = "" }: { children: ReactNode; className?: string }) { return <div className={cx("overflow-x-auto rounded-2xl border border-divider", className)}>{children}</div>; }
 export function TableHeader({ children }: { children: ReactNode }) { return <div className="grid gap-3 bg-well px-4 py-2.5 text-[10px] font-semibold uppercase tracking-[.12em] text-subtle">{children}</div>; }

@@ -15,9 +15,7 @@ export type FinanceAuditAction =
   | "amend" | "delete" | "void_ticket_sale" | "void_facility_booking" | "payment_method_change"
   | "transfer" | "balance_adjustment" | "vat_payment" | "vat_period_settled"
   | "deposit_received" | "deposit_returned" | "deposit_returned_partial" | "deposit_forfeited"
-  | "vat_settings" | "vat_period_reopened" | "vat_migration_applied" | "vat_migration_rolled_back"
-  // PRD Round 20, item C2.
-  | "starting_balances";
+  | "vat_settings" | "vat_period_reopened" | "vat_migration_applied" | "vat_migration_rolled_back";
 
 export async function writeFinanceAudit(entry: {
   action: FinanceAuditAction; recordType: string; recordId?: number | null; reference?: string | null; amount?: string | number | null;

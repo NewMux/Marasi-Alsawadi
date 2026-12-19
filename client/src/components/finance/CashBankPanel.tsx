@@ -4,7 +4,7 @@ import { trpc } from "@/lib/trpc";
 import { useT } from "@/lib/i18n";
 import { omanToday } from "@/lib/omanDate";
 import { DateField, EmptyState, Field, LoadingState, MetricCard, PrimaryButton, SelectField, Surface, TableFrame, TableHeader, TableRow, TextField, cx } from "@/components/MarasiUI";
-import { ArrowLeftRight, Banknote, Flag, Landmark, Scale } from "lucide-react";
+import { ArrowLeftRight, Banknote, Landmark, Scale } from "lucide-react";
 
 const money = (value: unknown) => `OMR ${Number(value || 0).toLocaleString("en-OM", { minimumFractionDigits: 3, maximumFractionDigits: 3 })}`;
 const ADJUSTMENT_CATEGORIES = ["counting_difference", "bank_charges", "bank_interest", "other"] as const;
@@ -20,12 +20,7 @@ export function CashBankPanel() {
   const today = omanToday();
   const { data: balances } = trpc.platform.finance.corrections.balances.useQuery({ asAt: today });
   const { data: movements = [], isLoading } = trpc.platform.finance.corrections.movements.useQuery({});
-  const { data: startingInfo } = trpc.platform.finance.corrections.startingBalances.useQuery();
   const refresh = () => { utils.platform.finance.corrections.invalidate(); utils.platform.finance.cashFlow.invalidate(); };
-  // PRD Round 20, item C2: the counted Cash and Bank balances, set once.
-  const [starting, setStarting] = useState({ startDate: today, cash: "", bank: "" });
-  const saveStarting = trpc.platform.finance.corrections.setStartingBalances.useMutation({ onSuccess: () => { refresh(); utils.platform.finance.pettyCashFunds.invalidate(); toast.success(t("finance.startingSaved")); }, onError: (error) => toast.error(error.message) });
-  const validBalance = (value: string) => /^\d+(\.\d{1,3})?$/.test(value.trim());
   const [transfer, setTransfer] = useState({ businessDate: today, fromAccount: "cash" as "cash" | "bank", amount: "", reason: "" });
   const [adjust, setAdjust] = useState({ businessDate: today, account: "cash" as "cash" | "bank", direction: "decrease" as "increase" | "decrease", amount: "", category: "counting_difference" as (typeof ADJUSTMENT_CATEGORIES)[number], reason: "" });
   const createTransfer = trpc.platform.finance.corrections.transfer.useMutation({ onSuccess: () => { refresh(); setTransfer({ ...transfer, amount: "", reason: "" }); toast.success(t("finance.transferSaved")); }, onError: (error) => toast.error(error.message) });
@@ -39,26 +34,6 @@ export function CashBankPanel() {
       <MetricCard icon={Banknote} label={t("reports.cashAccount")} value={balances ? money(balances.cash) : "…"} detail={t("finance.balanceToday")} tone="green"/>
       <MetricCard icon={Landmark} label={t("reports.bankAccount")} value={balances ? money(balances.bank) : "…"} detail={t("finance.balanceToday")} tone="blue"/>
     </div>
-    <Surface>
-      <div className="mb-4 flex items-start justify-between gap-3"><div><h2 className="font-serif text-2xl tracking-[-.04em]">{t("finance.startingTitle")}</h2><p className="mt-1.5 text-xs leading-5 text-muted">{t("finance.startingHint")}</p></div><Flag size={19} className="text-accent"/></div>
-      {!startingInfo ? <LoadingState/> : startingInfo.starting ? <div className="grid gap-2">
-        <p className="rounded-xl bg-well px-3 py-2 text-xs leading-5 text-ink">{t("finance.startingSet", { date: startingInfo.starting.startDate.split("-").reverse().join("/"), name: startingInfo.starting.createdByName || "—", cash: money(startingInfo.starting.cash), bank: money(startingInfo.starting.bank) })}</p>
-        {!startingInfo.fundingActive && <p className="rounded-xl bg-warning-bg px-3 py-2 text-[11px] leading-4 text-warning">{t("finance.startingPending", { date: startingInfo.starting.startDate.split("-").reverse().join("/") })}</p>}
-      </div> : <>
-        <div className="grid gap-3 sm:grid-cols-3">
-          <Field label={t("finance.startDate")}><DateField value={starting.startDate} onChange={(value) => setStarting({ ...starting, startDate: value })}/></Field>
-          <Field label={t("finance.startingCash")}><TextField inputMode="decimal" value={starting.cash} onChange={(event) => setStarting({ ...starting, cash: event.target.value })} placeholder="0.000"/></Field>
-          <Field label={t("finance.startingBank")}><TextField inputMode="decimal" value={starting.bank} onChange={(event) => setStarting({ ...starting, bank: event.target.value })} placeholder="0.000"/></Field>
-        </div>
-        <PrimaryButton className="mt-4" pending={saveStarting.isPending} onClick={() => {
-          if (!validBalance(starting.cash) || !validBalance(starting.bank)) return toast.error(t("finance.startingEnterAmounts"));
-          if (starting.startDate < startingInfo.today) return toast.error(t("finance.startingDateFuture"));
-          const cash = Number(starting.cash).toFixed(3); const bank = Number(starting.bank).toFixed(3);
-          if (!window.confirm(t("finance.startingConfirm", { date: starting.startDate.split("-").reverse().join("/"), cash: money(cash), bank: money(bank) }))) return;
-          saveStarting.mutate({ startDate: starting.startDate, cash, bank });
-        }}>{t("finance.saveStarting")}</PrimaryButton>
-      </>}
-    </Surface>
     <div className="grid gap-6 xl:grid-cols-2">
       <Surface>
         <div className="mb-4 flex items-start justify-between gap-3"><div><h2 className="font-serif text-2xl tracking-[-.04em]">{t("finance.transferTitle")}</h2><p className="mt-1.5 text-xs leading-5 text-muted">{t("finance.cashTransferHint")}</p></div><ArrowLeftRight size={19} className="text-accent"/></div>

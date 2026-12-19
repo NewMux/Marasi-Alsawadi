@@ -17,6 +17,11 @@ export type PettyCashTransaction = {
   categoryName: string;
   payee: string;
   receiptNumber: string;
+  // PRD Round 21, item 3: the custodian the transaction belongs to, so the
+  // Accountant and the Admin can search across all custodians. Item 6: a
+  // top-up's payment type ("cash" / "bank"; empty for older top-ups).
+  custodianName: string;
+  paymentType: string;
   // Money in is positive (a top-up), money out is negative (a spend). A
   // balance adjustment that took money back is a negative "topup".
   signedAmount: number;
@@ -39,7 +44,7 @@ export function omanDateOf(value: unknown, dateOnly = false): string {
 
 const timeOf = (value: unknown) => { const time = new Date(value as any).getTime(); return Number.isNaN(time) ? 0 : time; };
 
-export function buildPettyCashTransactions(spends: any[], allocations: any[]): PettyCashTransaction[] {
+export function buildPettyCashTransactions(spends: any[], allocations: any[], custodianName = ""): PettyCashTransaction[] {
   const rows: PettyCashTransaction[] = [];
   for (const spend of spends ?? []) {
     rows.push({
@@ -47,6 +52,7 @@ export function buildPettyCashTransactions(spends: any[], allocations: any[]): P
       date: omanDateOf(spend.businessDate, true), sortAt: timeOf(spend.createdAt),
       description: String(spend.description ?? ""), categoryName: String(spend.categoryName ?? ""),
       payee: String(spend.payee ?? ""), receiptNumber: String(spend.receiptNumber ?? ""),
+      custodianName: String(spend.custodianName ?? custodianName ?? ""), paymentType: "",
       signedAmount: -Math.abs(Number(spend.amount || 0)), raw: spend,
     });
   }
@@ -54,30 +60,64 @@ export function buildPettyCashTransactions(spends: any[], allocations: any[]): P
     const allocation = row.allocation ?? row;
     rows.push({
       key: `topup-${allocation.id}`, kind: "topup", id: Number(allocation.id),
-      date: omanDateOf(allocation.createdAt), sortAt: timeOf(allocation.createdAt),
+      // PRD Round 21, item 6: the date the Admin chose for the top-up; older
+      // top-ups (no such date) keep the day they were sent.
+      date: allocation.topUpDate ? omanDateOf(allocation.topUpDate, true) : omanDateOf(allocation.createdAt), sortAt: timeOf(allocation.createdAt),
       description: String(allocation.note ?? ""), categoryName: "",
       payee: String(row.sender?.name || row.sender?.username || ""), receiptNumber: "",
+      custodianName: String(row.custodianName ?? custodianName ?? ""), paymentType: String(allocation.paymentType ?? ""),
       signedAmount: Number(allocation.amount || 0), raw: row,
     });
   }
   return rows.sort((a, b) => (a.date === b.date ? b.sortAt - a.sortAt || b.id - a.id : a.date < b.date ? 1 : -1));
 }
 
-// B6: one box searches the text, category, payee, receipt number and
-// amount. "12.5", "12.500" and "12" all find a transaction of OMR 12.500.
+// PRD Round 21, item 3: Arabic is matched however it is typed — with or
+// without hamza or madda on the alef (أ إ آ ٱ → ا), ة/ه, ى/ي, ؤ/و, ئ/ي,
+// without diacritics or tatweel — and Arabic-Indic digits count as digits.
+export function normalizeSearchText(value: string): string {
+  return value
+    .replace(/[\u0660-\u0669]/g, (digit) => String(digit.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (digit) => String(digit.charCodeAt(0) - 0x06F0))
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, "")
+    .replace(/[\u0622\u0623\u0625\u0671]/g, "\u0627")
+    .replace(/\u0629/g, "\u0647")
+    .replace(/\u0649/g, "\u064A")
+    .replace(/\u0624/g, "\u0648")
+    .replace(/\u0626/g, "\u064A")
+    .toLowerCase();
+}
+
+const dayMonthYear = (iso: string) => { const [y, m, d] = iso.split("-"); return d && m && y ? `${d}/${m}/${y}` : ""; };
+
+// B6, extended in Round 21 (item 3): one box searches the description,
+// category, payee, receipt number, custodian name, payment type, date
+// (13/12/2026, 13/12 or 2026-12-13) and amount ("12.5", "12.500" and "12"
+// all find OMR 12.500). Several words must all match, in any order.
 export function matchesPettyCashSearch(transaction: PettyCashTransaction, query: string): boolean {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return true;
-  const text = [transaction.description, transaction.categoryName, transaction.payee, transaction.receiptNumber]
-    .join(" ").toLowerCase();
-  if (text.includes(needle)) return true;
+  const words = normalizeSearchText(query.trim()).split(/\s+/).filter(Boolean);
+  if (!words.length) return true;
+  const text = normalizeSearchText([
+    transaction.description, transaction.categoryName, transaction.payee, transaction.receiptNumber, transaction.custodianName,
+    transaction.paymentType === "bank" ? "bank بنك" : transaction.paymentType === "cash" ? "cash نقد" : "",
+  ].join(" "));
+  // Dates are searched only by something date-shaped (18/12, 18/12/2026,
+  // 2026-12-18), so a plain "12" still means an amount, not every December day.
+  const dates = ` ${transaction.date} ${dayMonthYear(transaction.date)}`;
   const amount = Math.abs(transaction.signedAmount);
-  const typed = needle.replace(/^omr\s*/, "").replace(/,/g, "");
-  if (/^\d+(\.\d*)?$/.test(typed)) {
-    if (Math.abs(Number(typed) - amount) < 0.0005) return true;
-    if (amount.toFixed(3).startsWith(typed)) return true;
-  }
-  return false;
+  // "OMR 50.000" is one amount, not two words.
+  const joined = words.join(" ").replace(/^omr\s+/, "omr");
+  return joined.split(" ").every((word) => {
+    if (/^\d{1,4}[/-]\d{1,2}([/-]\d{1,4})?$/.test(word)) {
+      // 8/12 is the same day as 08/12.
+      const padded = word.split(/([/-])/).map((part) => /^\d$/.test(part) ? `0${part}` : part).join("");
+      return dates.includes(padded);
+    }
+    if (text.includes(word)) return true;
+    const typed = word.replace(/^omr/, "").replace(/,/g, "");
+    if (/^\d+(\.\d*)?$/.test(typed)) return Math.abs(Number(typed) - amount) < 0.0005 || amount.toFixed(3).startsWith(typed);
+    return false;
+  });
 }
 
 // B4: the dates the report can be printed for — every day that has a

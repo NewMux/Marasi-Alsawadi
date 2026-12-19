@@ -1087,18 +1087,22 @@ export const pettyCashAllocations = mysqlTable("petty_cash_allocations", {
   note: varchar("note", { length: 256 }),
   createdBy: int("createdBy").notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
-  // PRD Round 20, item C2: the account the top-up was paid from, and the
-  // business date it left that account. NULL on every top-up sent before
-  // the starting balances took effect — those have no account effect.
+  // PRD Round 20, item C2: no longer written since Round 21 (always NULL).
+  // Kept because columns are never dropped; see paymentType below.
   sourceAccount: mysqlEnum("sourceAccount", ["cash", "bank"]),
   businessDate: date("businessDate"),
+  // PRD Round 21, item 6: the top-up's payment type, Cash or Bank, and its
+  // date (chosen by the Admin, today for the Accountant). Record only — no
+  // account balance is kept for either. NULL on every older top-up.
+  paymentType: mysqlEnum("paymentType", ["cash", "bank"]),
+  topUpDate: date("topUpDate"),
 });
 export type PettyCashAllocation = typeof pettyCashAllocations.$inferSelect;
 
-// PRD Round 20, item C2: the counted Cash and Bank balances, set once by the
-// Accountant at a start date of today or later. From that date Cash Flow
-// carries these as the accounts' opening balances, top-ups leave the chosen
-// account, and petty cash spends come out of the custodian's float only.
+// PRD Round 20, item C2: counted Cash and Bank starting balances. No longer
+// used since Round 21 (the client wants top-ups recorded as Cash or Bank only,
+// with no account balances). Kept because tables are never dropped; the app
+// neither reads nor writes it.
 export const accountStartingBalances = mysqlTable("account_starting_balances", {
   id: int("id").autoincrement().primaryKey(),
   account: mysqlEnum("account", ["cash", "bank"]).notNull().unique(),

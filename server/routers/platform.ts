@@ -50,15 +50,14 @@ import {
   listAssetRecords, createAssetRecord, getAssetRecord, updateAssetRecord, deleteAssetRecord,
   listAssetAdjustments, createAssetAdjustment, createAssetTransfer, getAssetCategoryBalances,
   getExpenseCategoryByCode, createPettyCashFund, ensurePettyCashFundForCustodian, getPettyCashFund, getPettyCashFundByCustodian, updatePettyCashFundAmount,
-  listPettyCashFundsWithBalances, listPettyCashSpends, createPettyCashSpendWithExpense, getPettyCashSpend, deletePettyCashSpendWithExpense, getPettyCashFundBalance,
+  listPettyCashFundsWithBalances, listPettyCashSpends, listAllPettyCashTransactions, createPettyCashSpendWithExpense, getPettyCashSpend, deletePettyCashSpendWithExpense, getPettyCashFundBalance,
   updatePettyCashSpendWithExpense, adjustPettyCashFundBalance, setPettyCashFundActive,
-  createPettyCashAllocation, listPettyCashAllocations, getAccountStartingBalances, setAccountStartingBalances,
+  createPettyCashAllocation, listPettyCashAllocations,
   listAttachmentsForEntry, listAttachmentsForEntries, createAttachment, getAttachment, deleteAttachment,
 } from "../ticketingDb";
 import { applyFacilityDiscount, calculateFacilityFees, calculateFacilityLineAmount, calculateFacilityVat, calculatePrdPurchasePricing, calculateTicketPricing, extractTicketToken, isPositiveMoney, MAX_TICKETS_PER_PURCHASE, minorToMoney, moneyToMinor, percentageToBasisPoints } from "../ticketingRules";
 import { normalizeRateCode } from "../rateCatalogRules";
 import { bookingRange, hasPhoneNumber, NAME_AND_PHONE_REQUIRED_MESSAGE, overlapMessage } from "../facilityBookingRules";
-import { topUpFundingActive } from "../pettyCashFunding";
 import { assertNotInSettledPeriod, getVatSettings, SettledPeriodError, writeFinanceAudit, snapshotLedgerRecord, findPettyCashSpendForExpense, changePaymentMethod, createAccountTransfer, createAccountAdjustment, listAccountMovements, listFinanceAudit, getAccountBalancesAsAt, ADJUSTMENT_CATEGORIES } from "../financeControl";
 import { createRestoreRequest, getRestoreRequest, isRestoreSupportUser, listRestoreRequests, updateRestoreRequest } from "../backup";
 import { publicTicketUrl, requestOrigin } from "../ticketUrl";
@@ -1949,30 +1948,6 @@ export const platformRouter = router({
         return { success: true };
       }),
       balances: ledgerEditorProcedure.input(z.object({ asAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) })).query(({ input }) => getAccountBalancesAsAt(input.asAt)),
-      // PRD Round 20, item C2: the counted Cash and Bank balances, set once
-      // by the Accountant at a start date of today or later. Also read by the
-      // top-up pop-up (whose roles are all finance roles) to know whether to
-      // ask for the source account.
-      startingBalances: ledgerEditorProcedure.query(async () => {
-        const starting = await getAccountStartingBalances();
-        return { starting, fundingActive: topUpFundingActive(starting, businessToday()), today: businessToday() };
-      }),
-      setStartingBalances: ledgerEditorProcedure.input(z.object({
-        startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Choose a valid start date"),
-        cash: z.string().trim().regex(/^\d+(\.\d{1,3})?$/, "Enter the Cash balance with up to three decimals"),
-        bank: z.string().trim().regex(/^\d+(\.\d{1,3})?$/, "Enter the Bank balance with up to three decimals"),
-      })).mutation(async ({ input, ctx }) => {
-        let saved: Awaited<ReturnType<typeof setAccountStartingBalances>>;
-        try { saved = await setAccountStartingBalances({ ...input, createdBy: ctx.user.id }); }
-        catch (error) { throw new TRPCError({ code: "BAD_REQUEST", message: error instanceof Error ? error.message : "The starting balances could not be saved" }); }
-        await writeFinanceAudit({
-          action: "starting_balances", recordType: "account_starting_balances", reference: `Cash ${saved.cash.toFixed(3)} · Bank ${saved.bank.toFixed(3)} from ${saved.startDate}`,
-          amount: saved.cash + saved.bank, oldValues: { recordedBeforeStartDate: saved.recordedBefore }, newValues: { startDate: saved.startDate, cash: saved.cash, bank: saved.bank },
-          reason: "Starting balances (counted) set once", businessDate: saved.startDate, userId: ctx.user.id,
-        });
-        await logActivity(ctx.user.id, "cash_flow.starting_balances", "account_starting_balances", undefined, `cash:${saved.cash.toFixed(3)} bank:${saved.bank.toFixed(3)} from:${saved.startDate}`);
-        return saved;
-      }),
       transfer: ledgerEditorProcedure.input(z.object({
         businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), fromAccount: z.enum(["cash", "bank"]),
         amount: z.string().refine(isPositiveMoney, "Enter a positive amount with up to three decimals"), reason: z.string().trim().min(3, "Enter a reason").max(500),
@@ -2327,21 +2302,22 @@ export const platformRouter = router({
       // PRD Round 5: a discrete, timestamped log of every top-up the Admin
       // sends to a custodian's fund — alongside updateAmount's raw (unlogged)
       // overwrite, which stays available for correcting a mistake.
-      // PRD Round 20, item C2: once the starting balances are in effect the
-      // pop-up asks which account pays the top-up, and the amount leaves that
-      // account. Before that the account is not asked for and not stored.
+      // PRD Round 21, item 6: every new top-up names its payment type, Cash
+      // or Bank (required), and its date. The Admin may choose the date
+      // (today or earlier, never in the future); the Accountant's top-ups
+      // are always dated today. Record only — no account, no balance.
       allocate: pettyCashTopUpProcedure.input(z.object({
         id: z.number().int().positive(), amount: z.string().refine(isPositiveMoney, "Enter a positive amount with up to three decimals"), note: z.string().max(256).optional(),
-        sourceAccount: z.enum(["cash", "bank"]).optional(),
+        paymentType: z.enum(["cash", "bank"], { message: "Choose the payment type: Cash or Bank" }),
+        topUpDate: dateInput.optional(),
       })).mutation(async ({ input, ctx }) => {
         const fund = await getPettyCashFund(input.id);
         if (!fund) throw new TRPCError({ code: "NOT_FOUND", message: "Petty cash fund was not found" });
         const today = businessToday();
-        const fundingActive = topUpFundingActive(await getAccountStartingBalances(), today);
-        if (fundingActive && !input.sourceAccount) throw new TRPCError({ code: "BAD_REQUEST", message: "Choose the account the top-up is paid from: Cash or Bank" });
-        const sourceAccount = fundingActive ? input.sourceAccount! : null;
-        const result = await createPettyCashAllocation({ fundId: input.id, amount: input.amount, note: input.note?.trim(), createdBy: ctx.user.id, sourceAccount, businessDate: sourceAccount ? today : null });
-        await logActivity(ctx.user.id, "petty_cash_fund.allocate", "petty_cash_fund", input.id, sourceAccount ? `${input.amount} from ${sourceAccount}` : input.amount);
+        const topUpDate = isConfigAdmin(ctx.user.role) && input.topUpDate ? input.topUpDate : today;
+        if (topUpDate > today) throw new TRPCError({ code: "BAD_REQUEST", message: "The top-up date cannot be in the future" });
+        const result = await createPettyCashAllocation({ fundId: input.id, amount: input.amount, note: input.note?.trim(), createdBy: ctx.user.id, paymentType: input.paymentType, topUpDate });
+        await logActivity(ctx.user.id, "petty_cash_fund.allocate", "petty_cash_fund", input.id, `${input.amount} OMR, dated ${topUpDate}, ${input.paymentType === "bank" ? "Bank" : "Cash"}`);
         return result;
       }),
       allocationsFor: pettyCashViewProcedure.input(z.object({ fundId: z.number().int().positive() })).query(({ input }) => listPettyCashAllocations(input.fundId)),
@@ -2352,6 +2328,8 @@ export const platformRouter = router({
         return listPettyCashAllocations(fund.id);
       }),
       spendsFor: pettyCashViewProcedure.input(z.object({ fundId: z.number().int().positive() })).query(({ input }) => listPettyCashSpends(input.fundId)),
+      // PRD Round 21, item 3: the search across all custodians.
+      allTransactions: pettyCashViewProcedure.query(() => listAllPettyCashTransactions()),
       mine: protectedProcedure.query(async ({ ctx }) => {
         if (ctx.user.role !== "petty_cash") return null;
         const fund = await getPettyCashFundByCustodian(ctx.user.id);

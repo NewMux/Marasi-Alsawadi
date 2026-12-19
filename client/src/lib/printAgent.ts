@@ -1,7 +1,8 @@
 import { renderTicketReceiptHtml } from "@/components/ticketReceiptHtml";
 import type { TicketReceiptData } from "@/components/TicketReceipt";
-import { renderFacilityReceiptHtml } from "@/components/facilityReceiptHtml";
+import { renderDepositReceiptHtml, renderFacilityReceiptHtml } from "@/components/facilityReceiptHtml";
 import type { FacilityReceiptData } from "@/components/FacilityReceipt";
+import type { DepositReceiptData } from "@/components/DepositReceipt";
 
 // The local print agent (see /print-agent in the repo) runs on the same PC
 // as the browser and listens on localhost only — that's what lets an HTTPS
@@ -32,4 +33,9 @@ export async function printViaAgent(data: TicketReceiptData, options?: { cut?: b
 
 export async function printFacilityReceiptViaAgent(data: FacilityReceiptData, options?: { cut?: boolean; openDrawer?: boolean }): Promise<boolean> {
   return sendHtmlToAgent(renderFacilityReceiptHtml(data), options);
+}
+
+// PRD Round 21, item 2: same route (and the same paper cut) as the ticket.
+export async function printDepositReceiptViaAgent(data: DepositReceiptData, options?: { cut?: boolean }): Promise<boolean> {
+  return sendHtmlToAgent(renderDepositReceiptHtml(data), options);
 }

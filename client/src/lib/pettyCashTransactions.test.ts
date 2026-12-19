@@ -38,6 +38,42 @@ describe("petty cash transactions (Round 20 B4–B6)", () => {
     expect(find("")).toHaveLength(4);
   });
 
+  it("Round 21: matches Arabic however it is spelled, dates, custodian and several words", () => {
+    const arabic = buildPettyCashTransactions([
+      { id: 9, businessDate: "2026-12-18", amount: "6.250", description: "شراء إسمنت للصيانة", categoryName: "صيانة", payee: "", receiptNumber: "", createdAt: "2026-12-18T06:00:00Z" },
+      { id: 10, businessDate: "2026-12-19", amount: "2.000", description: "مياه شرب للموظفين", categoryName: "", payee: "", receiptNumber: "", createdAt: "2026-12-19T06:00:00Z" },
+    ], [], "سالم الحارثي");
+    const find = (query: string) => arabic.filter((row) => matchesPettyCashSearch(row, query)).map((row) => row.key);
+    expect(find("اسمنت")).toEqual(["spend-9"]);
+    expect(find("إسمنت")).toEqual(["spend-9"]);
+    expect(find("صيانه")).toEqual(["spend-9"]);
+    expect(find("مِيَاه")).toEqual(["spend-10"]);
+    expect(find("٦٫٢٥".replace("٫", "."))).toEqual(["spend-9"]);
+    expect(find("18/12/2026")).toEqual(["spend-9"]);
+    expect(find("19/12")).toEqual(["spend-10"]);
+    expect(find("18/12/2026")).toEqual(["spend-9"]);
+    expect(find("2026-12-18")).toEqual(["spend-9"]);
+    expect(find("الحارثي")).toEqual(["spend-9", "spend-10"].reverse());
+    expect(find("مياه 2")).toEqual(["spend-10"]);
+    expect(find("مياه 6.25")).toEqual([]);
+    const english = buildPettyCashTransactions(spends, allocations);
+    const findEnglish = (query: string) => english.filter((row) => matchesPettyCashSearch(row, query)).map((row) => row.key);
+    expect(findEnglish("water 4.5")).toEqual(["spend-1"]);
+    expect(findEnglish("12")).toEqual(["spend-2"]);
+    expect(findEnglish("9/12")).toEqual(["topup-5"]);
+    expect(findEnglish("OMR 50.000")).toEqual(["topup-5"]);
+  });
+
+  it("Round 21: a top-up carries the date the Admin chose and its payment type", () => {
+    const rows = buildPettyCashTransactions([], [
+      { allocation: { id: 7, amount: "15.000", note: null, paymentType: "bank", topUpDate: "2026-12-15", createdAt: "2026-12-18T09:00:00Z" }, sender: { name: "Admin" }, custodianName: "Ali" },
+    ]);
+    expect(rows[0]).toMatchObject({ date: "2026-12-15", paymentType: "bank", custodianName: "Ali" });
+    expect(matchesPettyCashSearch(rows[0], "bank")).toBe(true);
+    expect(matchesPettyCashSearch(rows[0], "بنك")).toBe(true);
+    expect(matchesPettyCashSearch(rows[0], "cash")).toBe(false);
+  });
+
   it("lists every date with a transaction, plus today", () => {
     expect(pettyCashReportDates(rows, "2026-12-13")).toEqual(["2026-12-13", "2026-12-12", "2026-12-10", "2026-12-09"]);
   });

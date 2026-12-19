@@ -1,6 +1,7 @@
 import { createPortal } from "react-dom";
 import { cx } from "@/components/MarasiUI";
 import { marasiLogoIconDataUri } from "@/assets/marasiLogoIconDataUri";
+import { ReceiptField, omanDateTime, omanIsoDate } from "@/components/receiptFields";
 
 // PRD Round 18, item 7.1: the security-deposit receipts — one when the
 // deposit is taken, one when it is settled (returned, returned with a
@@ -19,6 +20,9 @@ export type DepositReceiptData = {
   customerPhone?: string | null;
   receiptNumber?: string | null;
   date: string;
+  // PRD Round 21, item 2: the moment the deposit was received (or settled,
+  // on a settlement receipt), printed as Oman date and time.
+  at?: string | Date | null;
   amount: string;
   paymentMethod: "cash" | "card";
   status: "held" | "returned" | "returned_partial" | "forfeited";
@@ -32,7 +36,10 @@ export const depositReceiptNumber = (depositId: number) => `DEP-${String(deposit
 
 const omr = (value: unknown) => `${Number(value || 0).toFixed(3)} OMR`;
 const method = (value: unknown) => value === "card" ? "بطاقة / Card" : "نقدًا / Cash";
-const dayMonthYear = (value: string) => { const [y, m, d] = value.split("-"); return d && m && y ? `${d}/${m}/${y}` : value; };
+// The business date may arrive as "YYYY-MM-DD", a full ISO timestamp or a
+// Date (superjson); only its calendar date is used.
+const isoDateOf = (value: unknown) => value instanceof Date ? value.toISOString().slice(0, 10) : String(value || "").slice(0, 10);
+const dayMonthYear = (value: unknown) => { const [y, m, d] = isoDateOf(value).split("-"); return d && m && y ? `${d}/${m}/${y}` : String(value || ""); };
 const STATUS: Record<DepositReceiptData["status"], string> = {
   held: "محتجز / Held",
   returned: "مُرجع بالكامل / Returned in full",
@@ -41,7 +48,13 @@ const STATUS: Record<DepositReceiptData["status"], string> = {
 };
 
 export function DepositReceiptTicket({ data }: { data: DepositReceiptData }) {
-  return <div className="ticket" dir="rtl">
+  // The time comes from the moment the deposit was recorded. When that
+  // moment falls on the deposit's own business date, date and time print as
+  // one line; a back-dated deposit prints its business date and, separately,
+  // when it was recorded.
+  const recorded = omanDateTime(data.at);
+  const sameDay = recorded && omanIsoDate(data.at) === isoDateOf(data.date);
+  return <div className="ticket receipt-doc" dir="rtl">
     <div className="center logo"><img src={marasiLogoIconDataUri} alt="" width="46" height="46"/></div>
     <div className="center brand-ar">مراسي السوادي</div>
     <div className="center brand-en">MARASI ALSAWADI</div>
@@ -50,23 +63,26 @@ export function DepositReceiptTicket({ data }: { data: DepositReceiptData }) {
     <div className="center title-ar">{data.kind === "received" ? "إيصال تأمين" : "إيصال تسوية التأمين"}</div>
     <div className="center title-en">{data.kind === "received" ? "SECURITY DEPOSIT RECEIPT" : "DEPOSIT SETTLEMENT RECEIPT"}</div>
     <div className="divider"/>
-    <table><tbody>
-      {data.receiptNumber && <tr><td className="label">رقم الإيصال / Receipt No</td><td className="value" dir="ltr">{data.receiptNumber}</td></tr>}
-      <tr><td className="label">الاسم / Name</td><td className="value">{data.customerName || "—"}</td></tr>
-      {data.customerPhone && <tr><td className="label">الهاتف / Phone</td><td className="value" dir="ltr">{data.customerPhone}</td></tr>}
-      <tr><td className="label">التاريخ / Date</td><td className="value">{dayMonthYear(data.date)}</td></tr>
-      <tr><td className="label">المرفق / Facility</td><td className="value">{data.facilityName}</td></tr>
-      <tr><td className="label">رقم الحجز / Booking</td><td className="value">#{data.bookingId}</td></tr>
-    </tbody></table>
+    {data.receiptNumber && <ReceiptField ar="رقم الإيصال" en="Receipt No" value={data.receiptNumber} ltr/>}
+    <ReceiptField ar="الاسم" en="Name" value={data.customerName}/>
+    {data.customerPhone && <ReceiptField ar="الهاتف" en="Phone" value={data.customerPhone} ltr/>}
+    {sameDay
+      ? <ReceiptField ar="التاريخ والوقت" en="Date & time" value={recorded} ltr/>
+      : <>
+        <ReceiptField ar="التاريخ" en="Date" value={dayMonthYear(data.date)} ltr/>
+        {recorded && <ReceiptField ar="وقت التسجيل" en="Recorded at" value={recorded} ltr/>}
+      </>}
+    <ReceiptField ar="رقم الحجز" en="Booking No" value={`#${data.bookingId}`} ltr/>
+    <ReceiptField ar="المرفق" en="Facility" value={data.facilityName}/>
     <div className="divider"/>
     <table><tbody>
       <tr><td className="label">مبلغ التأمين / Deposit</td><td className="value">{omr(data.amount)}</td></tr>
-      <tr><td className="label" style={{ fontSize: 10 }}>طريقة الدفع / Paid by</td><td className="value" style={{ fontSize: 10 }}>{method(data.paymentMethod)}</td></tr>
-      {data.kind === "settled" && Number(data.deductionAmount || 0) > 0 && <tr><td className="label" style={{ fontSize: 10 }}>الخصم / Deduction</td><td className="value" style={{ fontSize: 10 }}>−{omr(data.deductionAmount)}</td></tr>}
-      {data.kind === "settled" && data.deductionReason && <tr><td className="label" style={{ fontSize: 10 }}>السبب / Reason</td><td className="value" style={{ fontSize: 10, whiteSpace: "normal" }}>{data.deductionReason}</td></tr>}
-      {data.kind === "settled" && Number(data.refundAmount || 0) > 0 && <tr><td className="label" style={{ fontSize: 10 }}>طريقة الإرجاع / Refunded by</td><td className="value" style={{ fontSize: 10 }}>{method(data.refundMethod)}</td></tr>}
+      {data.kind === "settled" && Number(data.deductionAmount || 0) > 0 && <tr><td className="label">الخصم / Deduction</td><td className="value">−{omr(data.deductionAmount)}</td></tr>}
     </tbody></table>
-    <div className="center price-note" style={{ fontWeight: 700, marginTop: 6 }}>الحالة / Status: {STATUS[data.status]}</div>
+    <ReceiptField ar="طريقة الدفع" en="Paid by" value={method(data.paymentMethod)}/>
+    {data.kind === "settled" && data.deductionReason && <ReceiptField ar="السبب" en="Reason" value={data.deductionReason}/>}
+    {data.kind === "settled" && Number(data.refundAmount || 0) > 0 && <ReceiptField ar="طريقة الإرجاع" en="Refunded by" value={method(data.refundMethod)}/>}
+    <ReceiptField ar="الحالة" en="Status" value={STATUS[data.status]}/>
     <div className="center price" style={{ marginTop: 6 }}>{omr(data.kind === "received" ? data.amount : data.refundAmount)}</div>
     <div className="center price-note">{data.kind === "received" ? "تأمين مستلم (مسترد) / Deposit received (refundable)" : "المبلغ المُرجع / Amount refunded"}</div>
     <div className="divider"/>

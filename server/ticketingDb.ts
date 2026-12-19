@@ -4,12 +4,11 @@ import { alias } from "drizzle-orm/mysql-core";
 import {
   addonServices, assetAdjustments, assetCategories, assetRecords, attachments, expenseAdjustments, expenseCategories, expenseRecords, facilityBookingAddons, facilityBookings, facilityTypes, guests, partnerEntities, partnerDiscountRules, pettyCashAllocations, pettyCashFunds, pettyCashSpends, revenueAdjustments, revenueCategories, revenueRecords, salesTicketSequences, salesTransactionLines, salesTransactions,
   serviceRateFees, serviceRates, ticketFeeDefinitions, ticketCheckIns, ticketNumberSequences, ticketDiscountTiers, ticketTypes, visitorCategories, ticketPrices,
-  ticketPurchases, ticketPurchaseLines, ticketPurchaseFees, financeEntries, users, systemSettings, cashFlowAdjustments, financeSettlements, facilityCategories, accountMovements, facilityDeposits, financeAuditLog, accountStartingBalances,
+  ticketPurchases, ticketPurchaseLines, ticketPurchaseFees, financeEntries, users, systemSettings, cashFlowAdjustments, financeSettlements, facilityCategories, accountMovements, facilityDeposits, financeAuditLog,
 } from "../drizzle/schema";
 import { getDb, userDisplayNameSql } from "./db";
 import { bookingRange, describeRange, findBookingOverlap } from "./facilityBookingRules";
 import { sharesOfMethod, sharesOfSplit, summariseRevenueByPaymentMethod } from "./revenuePaymentMethods";
-import { accountBalancesOf, spendLeavesCash, startingBalanceBelongsTo, startingBalanceDifferences, validateStartingBalances, type CashAccount, type StartingBalances } from "./pettyCashFunding";
 import { calculateOperationalNet, calculatePrdPurchasePricing, decideGateEntry, formatPrdTicketNumber, formatTicketNumber, minorToMoney, moneyToMinor, validateMixedPaymentBreakdown, type PrdDiscountTierInput, type PrdTicketLineInput } from "./ticketingRules";
 
 export type SalesTransactionDraft = {
@@ -1736,10 +1735,11 @@ export async function updatePettyCashFundAmount(id: number, fixedAmount: string)
 // updatePettyCashFundAmount has always had) AND leaves a discrete, timestamped
 // record of the event — amount, when, and who sent it — which
 // updatePettyCashFundAmount's raw overwrite never did.
-// PRD Round 20, item C2: from the start date of the starting balances a
-// top-up also records the account it was paid from and its business date,
-// and Cash Flow takes it out of that account. Before that both stay NULL.
-export async function createPettyCashAllocation(data: { fundId: number; amount: string; note?: string; createdBy: number; sourceAccount?: CashAccount | null; businessDate?: string | null }) {
+// PRD Round 21, item 6: every new top-up records its payment type (Cash or
+// Bank) and its date (chosen by the Admin, today for the Accountant). Record
+// only: no Cash or Bank account and no running balance is kept for them.
+// Older top-ups keep NULL in both.
+export async function createPettyCashAllocation(data: { fundId: number; amount: string; note?: string; createdBy: number; paymentType?: "cash" | "bank" | null; topUpDate?: string | null }) {
   const db = await getDb(); if (!db) throw new Error("Database is unavailable");
   return db.transaction(async (tx) => {
     const fundRows = await tx.select().from(pettyCashFunds).where(eq(pettyCashFunds.id, data.fundId)).limit(1);
@@ -1747,7 +1747,7 @@ export async function createPettyCashAllocation(data: { fundId: number; amount: 
     if (!fund) throw new Error("Petty cash fund was not found");
     const newAmount = minorToMoney(moneyToMinor(String(fund.fixedAmount)) + moneyToMinor(data.amount));
     await tx.update(pettyCashFunds).set({ fixedAmount: newAmount }).where(eq(pettyCashFunds.id, data.fundId));
-    await tx.insert(pettyCashAllocations).values({ fundId: data.fundId, amount: data.amount, note: data.note || null, createdBy: data.createdBy, sourceAccount: data.sourceAccount ?? null, businessDate: data.sourceAccount ? data.businessDate ?? null : null } as any);
+    await tx.insert(pettyCashAllocations).values({ fundId: data.fundId, amount: data.amount, note: data.note || null, createdBy: data.createdBy, paymentType: data.paymentType ?? null, topUpDate: data.topUpDate ?? null } as any);
     const allocationRows = await tx.select().from(pettyCashAllocations).orderBy(desc(pettyCashAllocations.id)).limit(1);
     const updatedFundRows = await tx.select().from(pettyCashFunds).where(eq(pettyCashFunds.id, data.fundId)).limit(1);
     return { fund: updatedFundRows[0]!, allocation: allocationRows[0]! };
@@ -1773,6 +1773,36 @@ export async function listPettyCashSpends(fundId: number) {
     .leftJoin(expenseRecords, eq(pettyCashSpends.expenseRecordId, expenseRecords.id))
     .where(eq(pettyCashSpends.fundId, fundId)).orderBy(desc(pettyCashSpends.businessDate), desc(pettyCashSpends.id));
   return rows.map((row) => ({ ...row.spend, categoryId: row.categoryId, categoryName: row.categoryName, payee: row.payee, receiptNumber: row.receiptNumber }));
+}
+
+// PRD Round 21, item 3: every custodian's spends and top-ups in one go, each
+// with its custodian's name, so the Accountant and the Admin can search
+// across all custodians (by name, text, amount, receipt number or date).
+// Read-only. Petty cash volumes are small, so the whole history is sent.
+export async function listAllPettyCashTransactions() {
+  const db = await getDb(); if (!db) return { spends: [], allocations: [] };
+  const custodian = alias(users, "custodian");
+  const custodianName = userDisplayNameSql(custodian);
+  const [spends, allocations] = await Promise.all([
+    db.select({ spend: pettyCashSpends, categoryId: expenseRecords.categoryId, categoryName: expenseRecords.categoryName, payee: expenseRecords.payee, receiptNumber: expenseRecords.receiptNumber, custodianName })
+      .from(pettyCashSpends)
+      .leftJoin(expenseRecords, eq(pettyCashSpends.expenseRecordId, expenseRecords.id))
+      .leftJoin(pettyCashFunds, eq(pettyCashFunds.id, pettyCashSpends.fundId))
+      .leftJoin(custodian, eq(custodian.id, pettyCashFunds.custodianUserId))
+      .orderBy(desc(pettyCashSpends.businessDate), desc(pettyCashSpends.id)),
+    db.select({ allocation: pettyCashAllocations, sender: { id: users.id, name: userDisplayNameSql(), username: users.username }, custodianName })
+      .from(pettyCashAllocations)
+      .leftJoin(users, eq(pettyCashAllocations.createdBy, users.id))
+      .leftJoin(pettyCashFunds, eq(pettyCashFunds.id, pettyCashAllocations.fundId))
+      .leftJoin(custodian, eq(custodian.id, pettyCashFunds.custodianUserId))
+      .orderBy(desc(pettyCashAllocations.createdAt)),
+  ]);
+  return {
+    // A deleted custodian's spends still name them through the payee on
+    // the expense record (Round 20, item A5).
+    spends: spends.map((row) => ({ ...row.spend, categoryId: row.categoryId, categoryName: row.categoryName, payee: row.payee, receiptNumber: row.receiptNumber, custodianName: row.custodianName || row.payee || "" })),
+    allocations: allocations.map((row) => ({ allocation: row.allocation, sender: row.sender, custodianName: row.custodianName || "" })),
+  };
 }
 
 export async function setPettyCashFundActive(fundId: number, isActive: boolean) {
@@ -2304,9 +2334,7 @@ export async function deleteCashFlowAdjustment(id: number) {
 // position), balance adjustments, VAT payments and security deposits. cashIn
 // / cashOut are explicit so a transfer can move money between the two
 // accounts while inAmount / outAmount (the combined position) stay at zero.
-// PRD Round 20, item C2: also petty cash top-ups paid from an account, and
-// the one-off "opening balance set" difference on the start date.
-type CashMovementKind = "tickets" | "facilities" | "otherRevenue" | "expense" | "capex" | "adjustment" | "transfer" | "accountAdjustment" | "vatPayment" | "deposit" | "pettyCashTopUp" | "startingBalance";
+type CashMovementKind = "tickets" | "facilities" | "otherRevenue" | "expense" | "capex" | "adjustment" | "transfer" | "accountAdjustment" | "vatPayment" | "deposit";
 type CashMovement = { date: string; kind: CashMovementKind; description: string; inAmount: number; outAmount: number; bankIn: number; bankOut: number; cashIn: number; cashOut: number };
 type CashMovementDraft = Omit<CashMovement, "cashIn" | "cashOut"> & { cashIn?: number; cashOut?: number };
 type PaymentSplitSource = { paymentMethod: string | null; totalAmount: unknown; cashAmount: unknown; cardAmount: unknown; bankAmount: unknown };
@@ -2323,68 +2351,7 @@ export function bankFractionOf(source: PaymentSplitSource | undefined) {
   return Math.min(1, Math.max(0, (Number(source.cardAmount || 0) + Number(source.bankAmount || 0)) / total));
 }
 
-// PRD Round 20, item C2: the starting balances (if any) — the counted Cash
-// and Bank balances the Accountant set once, and the date they apply from.
-export async function getAccountStartingBalances(): Promise<(StartingBalances & { createdBy: number; createdByName: string | null; createdAt: Date }) | null> {
-  const db = await getDb(); if (!db) return null;
-  const rows = await db.select({ account: accountStartingBalances.account, businessDate: sql<string>`DATE_FORMAT(${accountStartingBalances.businessDate}, '%Y-%m-%d')`, amount: accountStartingBalances.amount, createdBy: accountStartingBalances.createdBy, createdAt: accountStartingBalances.createdAt, createdByName: userDisplayNameSql() })
-    .from(accountStartingBalances).leftJoin(users, eq(users.id, accountStartingBalances.createdBy));
-  if (!rows.length) return null;
-  const cash = rows.find((row) => row.account === "cash");
-  const bank = rows.find((row) => row.account === "bank");
-  const first = cash ?? bank!;
-  return { startDate: first.businessDate, cash: Number(cash?.amount || 0), bank: Number(bank?.amount || 0), createdBy: first.createdBy, createdByName: first.createdByName ?? null, createdAt: first.createdAt };
-}
-
-// Set once: both accounts together, at a start date of today or later. The
-// UNIQUE key on `account` makes a second attempt fail even if two people
-// press Save at the same moment.
-export async function setAccountStartingBalances(input: { startDate: string; cash: string; bank: string; createdBy: number }) {
-  const db = await getDb(); if (!db) throw new Error("Database is unavailable");
-  const existing = await getAccountStartingBalances();
-  const problem = validateStartingBalances(input, businessToday(), Boolean(existing));
-  if (problem) throw new Error(problem);
-  const cash = Number(input.cash).toFixed(3);
-  const bank = Number(input.bank).toFixed(3);
-  // What the records give for each account just before the start date, kept
-  // in the audit entry so the booked difference can be traced later.
-  const recordedBefore = accountBalancesOf(await listRecordedCashMovements({ before: input.startDate }, null));
-  try {
-    await db.transaction(async (tx) => {
-      await tx.insert(accountStartingBalances).values([
-        { account: "cash", businessDate: input.startDate as any, amount: cash, createdBy: input.createdBy },
-        { account: "bank", businessDate: input.startDate as any, amount: bank, createdBy: input.createdBy },
-      ]);
-    });
-  } catch (error) {
-    if ((error as { code?: string }).code === "ER_DUP_ENTRY") throw new Error("The starting balances were already set. Correct them with a balance adjustment instead.");
-    throw error;
-  }
-  return { startDate: input.startDate, cash: Number(cash), bank: Number(bank), recordedBefore };
-}
-
 async function listCashMovements(range: { before?: string; from?: string; to?: string }): Promise<CashMovement[]> {
-  const starting = await getAccountStartingBalances();
-  const recorded = await listRecordedCashMovements(range, starting?.startDate ?? null);
-  if (!starting || !startingBalanceBelongsTo(starting.startDate, range)) return recorded;
-  // From the start date each account opens at the counted figure: one
-  // movement per account for the difference between the counted figure and
-  // what the records gave up to the start date.
-  const recordedBefore = accountBalancesOf(await listRecordedCashMovements({ before: starting.startDate }, starting.startDate));
-  const opening: CashMovement[] = startingBalanceDifferences(starting, recordedBefore).map((row) => {
-    const inAmount = row.difference > 0 ? row.difference : 0;
-    const outAmount = row.difference < 0 ? -row.difference : 0;
-    const bank = row.account === "bank";
-    return {
-      date: starting.startDate, kind: "startingBalance",
-      description: `Opening balance set (counted) — ${bank ? "Bank Account" : "Cash Account"}: OMR ${row.counted.toFixed(3)} counted, OMR ${row.recorded.toFixed(3)} in the records before`,
-      inAmount, outAmount, bankIn: bank ? inAmount : 0, bankOut: bank ? outAmount : 0, cashIn: bank ? 0 : inAmount, cashOut: bank ? 0 : outAmount,
-    };
-  });
-  return [...opening, ...recorded].sort((a, b) => a.date.localeCompare(b.date));
-}
-
-async function listRecordedCashMovements(range: { before?: string; from?: string; to?: string }, startDate: string | null): Promise<CashMovement[]> {
   const db = await getDb(); if (!db) return [];
   const within = (column: any) => range.before
     ? sql`${column} < ${range.before}`
@@ -2409,7 +2376,7 @@ async function listRecordedCashMovements(range: { before?: string; from?: string
       // A deposit deduction is income for the reports, but its money was
       // already counted when the deposit itself was received (below).
       .where(and(eq(financeEntries.type, "revenue"), within(financeEntries.date), notOpening(financeEntries.description), sql`(${financeEntries.referenceType} IS NULL OR ${financeEntries.referenceType} != 'deposit_deduction')`)),
-    db.select({ date: dateOf(financeEntries.date), description: financeEntries.description, referenceType: financeEntries.referenceType, amount: financeEntries.amount, linkedPaid: expenseRecords.paidAmount, linkedAmount: expenseRecords.amount, linkedAccount: expenseRecords.paymentAccount, settled: settledFor("expense") })
+    db.select({ date: dateOf(financeEntries.date), description: financeEntries.description, amount: financeEntries.amount, linkedPaid: expenseRecords.paidAmount, linkedAmount: expenseRecords.amount, linkedAccount: expenseRecords.paymentAccount, settled: settledFor("expense") })
       .from(financeEntries).leftJoin(expenseRecords, eq(expenseRecords.financeEntryId, financeEntries.id))
       .where(and(eq(financeEntries.type, "expense"), within(financeEntries.date), notOpening(financeEntries.description))),
     db.select({ date: dateOf(assetRecords.businessDate), description: assetRecords.description, amount: assetRecords.amount, paidAmount: assetRecords.paidAmount, paymentAccount: assetRecords.paymentAccount, settled: settledFor("asset") })
@@ -2455,9 +2422,6 @@ async function listRecordedCashMovements(range: { before?: string; from?: string
     movements.push({ date: row.date, kind: revenueKind(row.referenceType), description: row.description || "", inAmount, outAmount: 0, bankIn: bankShare(inAmount, revenueBankFraction(row)), bankOut: 0 });
   }
   for (const row of expenseRows) {
-    // PRD Round 20, item C2: from the start date a petty cash spend comes
-    // out of the custodian's float, which already left Cash at the top-up.
-    if (row.referenceType === "petty_cash_spend" && !spendLeavesCash(row.date, startDate)) continue;
     const outAmount = paidOf(row.linkedPaid, row.linkedAmount, row.amount, row.settled);
     movements.push({ date: row.date, kind: "expense", description: row.description || "", inAmount: 0, outAmount, bankIn: 0, bankOut: bankShare(outAmount, accountFraction(row.linkedAccount)) });
   }
@@ -2478,18 +2442,13 @@ async function listRecordedCashMovements(range: { before?: string; from?: string
   }
   // PRD Round 18, items 4.6.2 / 4.6.3 / 8.3: transfers, balance adjustments
   // and VAT payments; item 7.1: deposits received and refunded.
-  const [movementRows, depositsReceived, depositsSettled, topUpRows] = await Promise.all([
+  const [movementRows, depositsReceived, depositsSettled] = await Promise.all([
     db.select({ date: dateOf(accountMovements.businessDate), kind: accountMovements.kind, fromAccount: accountMovements.fromAccount, toAccount: accountMovements.toAccount, account: accountMovements.account, direction: accountMovements.direction, category: accountMovements.category, amount: accountMovements.amount, reason: accountMovements.reason })
       .from(accountMovements).where(within(accountMovements.businessDate)),
     db.select({ date: dateOf(facilityDeposits.businessDate), id: facilityDeposits.id, bookingId: facilityDeposits.bookingId, amount: facilityDeposits.amount, method: facilityDeposits.paymentMethod })
       .from(facilityDeposits).where(within(facilityDeposits.businessDate)),
     db.select({ date: dateOf(facilityDeposits.settledDate), id: facilityDeposits.id, bookingId: facilityDeposits.bookingId, refundAmount: facilityDeposits.refundAmount, refundMethod: facilityDeposits.refundMethod })
       .from(facilityDeposits).where(and(sql`${facilityDeposits.settledDate} IS NOT NULL`, within(facilityDeposits.settledDate))),
-    // PRD Round 20, item C2: top-ups paid from an account. Older top-ups have
-    // no account and no business date, so they are never picked up here.
-    db.select({ date: dateOf(pettyCashAllocations.businessDate), amount: pettyCashAllocations.amount, sourceAccount: pettyCashAllocations.sourceAccount, note: pettyCashAllocations.note, custodianName: userDisplayNameSql() })
-      .from(pettyCashAllocations).innerJoin(pettyCashFunds, eq(pettyCashFunds.id, pettyCashAllocations.fundId)).leftJoin(users, eq(users.id, pettyCashFunds.custodianUserId))
-      .where(and(isNotNull(pettyCashAllocations.sourceAccount), isNotNull(pettyCashAllocations.businessDate), within(pettyCashAllocations.businessDate))),
   ]);
   const accountName = (account: unknown) => account === "bank" ? "Bank Account" : "Cash Account";
   for (const row of movementRows) {
@@ -2515,46 +2474,33 @@ async function listRecordedCashMovements(range: { before?: string; from?: string
     if (!(amount > 0)) continue;
     movements.push({ date: row.date, kind: "deposit", description: `Security deposit refunded — booking #${row.bookingId}`, inAmount: 0, outAmount: amount, bankIn: 0, bankOut: row.refundMethod === "card" ? amount : 0 });
   }
-  for (const row of topUpRows) {
-    const amount = Number(row.amount || 0);
-    if (!(amount > 0)) continue;
-    movements.push({ date: row.date, kind: "pettyCashTopUp", description: `Petty cash top-up — ${row.custodianName || "custodian"}${row.note ? ` — ${row.note}` : ""}`, inAmount: 0, outAmount: amount, bankIn: 0, bankOut: row.sourceAccount === "bank" ? amount : 0 });
-  }
   return movements.map((row) => ({ ...row, cashIn: row.cashIn ?? round3(row.inAmount - row.bankIn), cashOut: row.cashOut ?? round3(row.outAmount - row.bankOut) }))
     .sort((a, b) => a.date.localeCompare(b.date));
 }
 
 export async function getCashFlowStatus(from: string, to: string) {
-  const [before, period, receivablePayable, depositsHeld, starting] = await Promise.all([listCashMovements({ before: from }), listCashMovements({ from, to }), getReceivablePayableAsAt(to), getDepositsHeldAsAt(to), getAccountStartingBalances()]);
+  const [before, period, receivablePayable, depositsHeld] = await Promise.all([listCashMovements({ before: from }), listCashMovements({ from, to }), getReceivablePayableAsAt(to), getDepositsHeldAsAt(to)]);
   const round = (value: number) => Math.round(value * 1000) / 1000;
   const sumOf = (rows: CashMovement[], pick: (row: CashMovement) => number) => round(rows.reduce((total, row) => total + pick(row), 0));
   const openingBalance = sumOf(before, (row) => row.inAmount - row.outAmount);
   const byKind = (kind: CashMovement["kind"], side: "inAmount" | "outAmount") => sumOf(period.filter((row) => row.kind === kind), (row) => row[side]);
   const inflows = { tickets: byKind("tickets", "inAmount"), facilities: byKind("facilities", "inAmount"), otherRevenue: byKind("otherRevenue", "inAmount") };
-  // PRD Round 20, item C2: top-ups paid from Cash or Bank are money out.
-  const outflows = { expenses: byKind("expense", "outAmount"), capex: byKind("capex", "outAmount"), pettyCashTopUps: byKind("pettyCashTopUp", "outAmount") };
+  const outflows = { expenses: byKind("expense", "outAmount"), capex: byKind("capex", "outAmount") };
   const adjustments = { added: byKind("adjustment", "inAmount"), deducted: byKind("adjustment", "outAmount") };
   const totalIn = round(inflows.tickets + inflows.facilities + inflows.otherRevenue);
-  const totalOut = round(outflows.expenses + outflows.capex + outflows.pettyCashTopUps);
+  const totalOut = round(outflows.expenses + outflows.capex);
   // PRD Round 18: money that is neither revenue nor expense, on its own lines.
   const accountAdjustments = { added: byKind("accountAdjustment", "inAmount"), deducted: byKind("accountAdjustment", "outAmount") };
   const vatPaid = byKind("vatPayment", "outAmount");
   const deposits = { received: byKind("deposit", "inAmount"), refunded: byKind("deposit", "outAmount") };
-  // PRD Round 20, item C2: the difference booked when the starting balances
-  // take effect (only in a period that starts before the start date and runs
-  // over it; a period that starts on it simply opens at the counted figures).
-  const startingBalance = { added: byKind("startingBalance", "inAmount"), deducted: byKind("startingBalance", "outAmount") };
-  const closingBalance = round(openingBalance + totalIn - totalOut + adjustments.added - adjustments.deducted + accountAdjustments.added - accountAdjustments.deducted - vatPaid + deposits.received - deposits.refunded + startingBalance.added - startingBalance.deducted);
-  // Petty cash spent in the period from the start date on: still an expense
-  // in every report, but out of the custodians' floats, not out of Cash.
-  const spentFromFloat = starting ? await sumPettyCashSpends(starting.startDate > from ? starting.startDate : from, to) : 0;
+  const closingBalance = round(openingBalance + totalIn - totalOut + adjustments.added - adjustments.deducted + accountAdjustments.added - accountAdjustments.deducted - vatPaid + deposits.received - deposits.refunded);
   // PRD Round 17, items 5.1/5.2: the same figures per ledger — the Bank
   // Account (bank transfers and card) and the Cash Account (the rest). The
   // two always add up to the combined figures above.
   const accountSummary = (bank: boolean) => {
     const inOf = (row: CashMovement) => bank ? row.bankIn : row.cashIn;
     const outOf = (row: CashMovement) => bank ? row.bankOut : row.cashOut;
-    const isAdjustment = (row: CashMovement) => row.kind === "adjustment" || row.kind === "accountAdjustment" || row.kind === "startingBalance";
+    const isAdjustment = (row: CashMovement) => row.kind === "adjustment" || row.kind === "accountAdjustment";
     const regular = period.filter((row) => !isAdjustment(row) && row.kind !== "transfer");
     const adjustmentRows = period.filter(isAdjustment);
     const transferRows = period.filter((row) => row.kind === "transfer");
@@ -2568,22 +2514,11 @@ export async function getCashFlowStatus(from: string, to: string) {
     return { openingBalance: opening, moneyIn, moneyOut, added, deducted, transfersIn, transfersOut, closingBalance: round(opening + moneyIn - moneyOut + added - deducted + transfersIn - transfersOut) };
   };
   return {
-    from, to, openingBalance, inflows: { ...inflows, total: totalIn }, outflows: { ...outflows, total: totalOut }, adjustments, accountAdjustments, vatPaid, deposits, startingBalance, closingBalance,
-    pettyCash: { topUps: outflows.pettyCashTopUps, spentFromFloat },
-    startingBalances: starting ? { startDate: starting.startDate, cash: starting.cash, bank: starting.bank } : null,
+    from, to, openingBalance, inflows: { ...inflows, total: totalIn }, outflows: { ...outflows, total: totalOut }, adjustments, accountAdjustments, vatPaid, deposits, closingBalance,
     accounts: { cash: accountSummary(false), bank: accountSummary(true) },
     receivable: receivablePayable.receivable, payable: receivablePayable.payable, depositsHeld,
     movements: period,
   };
-}
-
-// PRD Round 20, item C2: petty cash spent between two dates (inclusive).
-async function sumPettyCashSpends(from: string, to: string) {
-  if (from > to) return 0;
-  const db = await getDb(); if (!db) return 0;
-  const [row] = await db.select({ total: sql<string>`COALESCE(SUM(${financeEntries.amount}), 0)` }).from(financeEntries)
-    .where(and(eq(financeEntries.type, "expense"), eq(financeEntries.referenceType, "petty_cash_spend"), sql`${financeEntries.date} >= ${from}`, sql`${financeEntries.date} <= ${to}`));
-  return Math.round(Number(row?.total || 0) * 1000) / 1000;
 }
 
 // PRD Round 20, item B8: the period's revenue (the same ledger entries the

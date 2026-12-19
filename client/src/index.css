@@ -130,6 +130,24 @@ button:active { transform: scale(.98); }
   #print-ticket .terms { font-size: 7.5pt; color: #000; font-weight: 600; line-height: 1.55; }
   #print-ticket .contact { font-size: 9pt; color: #000; font-weight: 700; line-height: 1.6; overflow-wrap: anywhere; }
   #print-ticket.receipt-58 .contact { font-size: 8pt; }
+  /* PRD Round 21, items 1-2: the facility booking and security deposit
+     receipts only (.receipt-doc; the entry ticket has no such class and is
+     untouched). Each field is a label line with its value below, wrapping
+     instead of running off the paper; every small line is solid black and
+     bold so it reads on thermal paper. */
+  #print-ticket .receipt-doc, #print-ticket .receipt-doc * { color: #000; }
+  #print-ticket .receipt-doc .rfield { padding: .9mm 0; }
+  #print-ticket .receipt-doc table { table-layout: fixed; }
+  #print-ticket .receipt-doc table.rlabel { font-size: 7.5pt; }
+  #print-ticket .receipt-doc table.rlabel td { padding: 0; font-weight: 700; line-height: 1.3; overflow-wrap: anywhere; }
+  #print-ticket .receipt-doc table.rlabel td.ar { text-align: right; }
+  #print-ticket .receipt-doc table.rlabel td.en { text-align: left; }
+  #print-ticket .receipt-doc table.rheading { font-size: 8.5pt; margin-bottom: 1mm; }
+  #print-ticket .receipt-doc .rfield-value { margin-top: .3mm; font-size: 9.5pt; font-weight: 700; line-height: 1.3; white-space: normal; overflow-wrap: anywhere; text-align: start; }
+  #print-ticket .receipt-doc td.label { font-weight: 700; overflow-wrap: anywhere; }
+  #print-ticket .receipt-doc td.value { width: 40%; }
+  #print-ticket .receipt-doc .price-note { font-size: 8pt; font-weight: 700; }
+  #print-ticket .receipt-doc .terms { font-weight: 700; }
 
   /* A4 printable reports (Command Center comprehensive report, Revenue
      Report exports) — a second, independent print target from the 80mm

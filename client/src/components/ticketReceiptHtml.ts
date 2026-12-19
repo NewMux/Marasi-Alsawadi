@@ -29,6 +29,20 @@ export const STANDALONE_RECEIPT_STYLES = `
   .price-note { font-size: 17px; color: #000; margin-top: 4px; }
   .terms { font-size: 18px; color: #000; font-weight: 600; line-height: 1.55; }
   .contact { font-size: 22px; color: #000; font-weight: 700; line-height: 1.6; overflow-wrap: anywhere; }
+  /* PRD Round 21, items 1-2: booking and deposit receipts only (see index.css). */
+  .receipt-doc, .receipt-doc * { color: #000; }
+  .receipt-doc .rfield { padding: 7px 0; }
+  .receipt-doc table { table-layout: fixed; }
+  .receipt-doc table.rlabel { font-size: 18px; }
+  .receipt-doc table.rlabel td { padding: 0; font-weight: 700; line-height: 1.3; overflow-wrap: anywhere; }
+  .receipt-doc table.rlabel td.ar { text-align: right; }
+  .receipt-doc table.rlabel td.en { text-align: left; }
+  .receipt-doc table.rheading { font-size: 20px; margin-bottom: 8px; }
+  .receipt-doc .rfield-value { margin-top: 2px; font-size: 23px; font-weight: 700; line-height: 1.3; white-space: normal; overflow-wrap: anywhere; text-align: start; }
+  .receipt-doc td.label { font-weight: 700; overflow-wrap: anywhere; }
+  .receipt-doc td.value { width: 40%; }
+  .receipt-doc .price-note { font-size: 19px; font-weight: 700; }
+  .receipt-doc .terms { font-weight: 700; }
 `;
 
 /** Renders a full, standalone HTML document containing just the `.ticket` markup — used by the local print agent to screenshot the receipt. */

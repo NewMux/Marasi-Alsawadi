@@ -5,7 +5,8 @@ import { trpc } from "@/lib/trpc";
 import { CountryField, DateField, EmptyState, Field, LoadingState, PageHeader, PrimaryButton, SearchField, SecondaryButton, SelectField, StatusPill, Surface, TableFrame, TableHeader, TableRow, TextField, toIsoDateLocal, toIsoDateString, cx } from "@/components/MarasiUI";
 import { BookingInfoList, HourlyAvailabilityTimeline, useDailyAvailability, type FacilityAvailabilityBooking } from "@/components/FacilityAvailability";
 import { FacilityReceipt, type FacilityReceiptData } from "@/components/FacilityReceipt";
-import { printFacilityReceiptViaAgent } from "@/lib/printAgent";
+import { printDepositReceiptViaAgent, printFacilityReceiptViaAgent } from "@/lib/printAgent";
+import { bilingualDuration } from "@/components/receiptFields";
 import { Textarea } from "@/components/ui/textarea";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { applyCountryDialCode, COUNTRY_DIAL_CODES, DEFAULT_COUNTRY } from "@/lib/countries";
@@ -101,9 +102,17 @@ export default function FacilityBookingsPage() {
   const depositReceiptData = (deposit: any, booking: any, kind: "received" | "settled"): DepositReceiptData => ({
     kind, bookingId: booking.id, facilityName: booking.facilityTypeName, customerName: booking.customerName ?? null,
     customerPhone: customerPhoneForBooking(booking.id), receiptNumber: deposit.id ? depositReceiptNumber(Number(deposit.id)) : null, date: kind === "received" ? deposit.businessDate : (deposit.settledDate ?? today),
+    // PRD Round 21, item 2: when it was received (or settled), in Oman time.
+    at: kind === "received" ? deposit.createdAt ?? null : deposit.settledAt ?? null,
     amount: String(deposit.amount), paymentMethod: deposit.paymentMethod, status: deposit.status, refundAmount: deposit.refundAmount, refundMethod: deposit.refundMethod, deductionAmount: deposit.deductionAmount, deductionReason: deposit.deductionReason,
   });
-  const printDeposit = (data: DepositReceiptData) => { setDepositPrint(data); requestAnimationFrame(() => requestAnimationFrame(() => window.print())); };
+  // PRD Round 21, item 2: through the print agent first, like the ticket
+  // (which also sends the paper-cut command); the browser print dialog only
+  // when the agent is not running on this PC.
+  const printDeposit = async (data: DepositReceiptData) => {
+    if (await printDepositReceiptViaAgent(data)) { toast.success(t("tickets.sentToPrinter")); return; }
+    setDepositPrint(data); requestAnimationFrame(() => requestAnimationFrame(() => window.print()));
+  };
   const recordDeposit = trpc.platform.facilityBookings.deposits.record.useMutation({
     onSuccess: (deposit) => { utils.platform.facilityBookings.deposits.invalidate(); utils.platform.finance.invalidate(); toast.success(t("deposit.recorded")); const booking = depositBooking; setDepositBooking(null); if (booking) printDeposit(depositReceiptData({ ...deposit, businessDate: depositForm.businessDate }, booking, "received")); },
     onError: (error) => toast.error(error.message),
@@ -231,7 +240,8 @@ export default function FacilityBookingsPage() {
           facilityName: selectedFacility.name, customerName: (data.customer as any)?.fullName || customerName.trim(), bookingDate: (data.booking as any).bookingDate,
           customerPhone: (data.customer as any)?.phone || (phoneEntered ? customerPhone.trim() : null),
           ...receiptPeriod(selectedFacility.pricingMethod, (data.booking as any).bookingDate, (data.booking as any).startTime, quantity),
-          durationLabel: selectedFacility.pricingMethod === "daily" ? `${quantity} ${quantity === 1 ? t("facility.day") : t("facility.daysWord")}` : selectedFacility.pricingMethod === "hourly" ? `${quantity.toFixed(2)} ${t("facility.hoursWord")}` : null,
+          bookingNumber: (data.booking as any).id ?? null,
+          durationLabel: selectedFacility.pricingMethod === "daily" ? bilingualDuration("day", quantity) : selectedFacility.pricingMethod === "hourly" ? bilingualDuration("hour", quantity) : null,
           facilityAmount: pricing.facilityAmount, addons: (pricing.addons as any[]).map((addon) => ({ name: addon.addonServiceName, quantity: addon.quantity, amount: addon.amount })),
           notes: notes.trim() || null, totalAmount: pricing.totalAmount,
           partnerEntityName: (pricing as any).partnerEntity?.name || null, discountPercentage: (pricing as any).discountPercentage || null, discountAmount: (pricing as any).discountAmount,
@@ -372,7 +382,8 @@ export default function FacilityBookingsPage() {
       bookingDate: row.booking.bookingDate,
       customerPhone: row.customer?.phone || null,
       ...receiptPeriod(facility?.pricingMethod, row.booking.bookingDate, row.booking.startTime, quantity),
-      durationLabel: facility?.pricingMethod === "daily" ? `${quantity} ${quantity === 1 ? t("facility.day") : t("facility.daysWord")}` : facility?.pricingMethod === "hourly" ? `${quantity.toFixed(2)} ${t("facility.hoursWord")}` : null,
+      bookingNumber: row.booking.id,
+      durationLabel: facility?.pricingMethod === "daily" ? bilingualDuration("day", quantity) : facility?.pricingMethod === "hourly" ? bilingualDuration("hour", quantity) : null,
       facilityAmount: row.booking.facilityAmount, addons: (row.addons as any[]).map((addon: any) => ({ name: addon.addonServiceName, quantity: addon.quantity, amount: addon.amount })),
       notes: row.booking.notes || null, totalAmount: row.booking.totalAmount,
       partnerEntityName: row.booking.partnerEntityName || null, discountPercentage: row.booking.discountPercentage || null, discountAmount: discountAmount.toFixed(3),
